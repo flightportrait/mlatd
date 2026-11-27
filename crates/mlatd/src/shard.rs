@@ -42,11 +42,14 @@ pub enum ShardMsg {
         m: String,
         at_scaled: f64,
     },
-    ClockReset(RxRef),
+    /// clock_reset / clock_jump; with the new clock's frequency when the
+    /// client names one.
+    ClockReset(RxRef, Option<f64>),
     /// Stats-push fields for one receiver: (peer_count, outlier_percent,
     /// quarantined).
     ReceiverStats(RxRef, oneshot::Sender<Option<(usize, f64, bool)>>),
-    Stats(oneshot::Sender<(usize, u64, u64, u64)>),
+    /// (live receivers, counters with their gauges).
+    Stats(oneshot::Sender<(usize, crate::stats::Counters)>),
     SyncJson(oneshot::Sender<serde_json::Value>),
     /// clients.json and aircraft.json contents for this shard.
     StateJson(oneshot::Sender<(serde_json::Value, serde_json::Value)>),
@@ -326,17 +329,12 @@ pub async fn run_shard(
                         state.on_sync(rx, et, ot, &em, &om, at_scaled)
                     }
                     ShardMsg::Mlat { rx, t, m, at_scaled } => state.on_mlat(rx, t, &m, at_scaled),
-                    ShardMsg::ClockReset(rx) => state.clock_reset(rx),
+                    ShardMsg::ClockReset(rx, freq) => state.clock_reset(rx, freq),
                     ShardMsg::ReceiverStats(rx, reply) => {
                         let _ = reply.send(state.receiver_stats(rx));
                     }
                     ShardMsg::Stats(reply) => {
-                        let _ = reply.send((
-                            state.live_receivers(),
-                            state.stats_sync_obs,
-                            state.stats_solved,
-                            state.stats_rejected,
-                        ));
+                        let _ = reply.send((state.live_receivers(), state.counters_now()));
                     }
                     ShardMsg::SyncJson(reply) => {
                         let _ = reply.send(state.sync_json());

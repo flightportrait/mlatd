@@ -15,6 +15,7 @@ mod clocksync;
 mod shard;
 mod solve;
 mod state;
+mod stats;
 mod track;
 mod traffic;
 
@@ -117,6 +118,28 @@ struct Cli {
     /// so it is a relief valve for a saturated uplink, not a default.
     #[arg(long, default_value_t = 0)]
     sync_aircraft_per_receiver: usize,
+    /// What to do with a fix that nothing vouches for: one solved from
+    /// four receivers (no spare equation to speak of) on an aircraft whose
+    /// track is not established yet. `track` holds such fixes back until
+    /// the aircraft's fixes line up into a track, as mlat-server's
+    /// filtered output does; they still build the track. `off` publishes
+    /// every accepted fix, as 0.4 did. Fixes from five or more receivers
+    /// are never held.
+    #[arg(long, value_enum, default_value_t = HoldBack::Track)]
+    hold_back: HoldBack,
+    /// Fewest receivers a fix is solved from: 3 or 4. With 3, a frame
+    /// three receivers heard is solved at the altitude the aircraft
+    /// reports, as mlat-server does; such a fix has no spare measurement
+    /// and is published only on an established track. 4 turns
+    /// three-receiver fixes off.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(3..=4))]
+    min_receivers: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum HoldBack {
+    Track,
+    Off,
 }
 
 #[tokio::main]
@@ -157,13 +180,15 @@ async fn main() -> Result<()> {
     let mut handles = Vec::new();
     for shard_id in 0..n_shards {
         let (tx, rx) = mpsc::channel::<ShardMsg>(8192);
-        let state = State::new(
+        let mut state = State::new(
             shard_id,
             cli.time_scale,
             mlat_adsb,
             cli.write_filtered_csv.is_some(),
             (epoch_unix, epoch_real),
         );
+        state.hold_back = cli.hold_back == HoldBack::Track;
+        state.min_receivers = usize::from(cli.min_receivers);
         tokio::spawn(shard::run_shard(state, rx, out_tx.clone(), window));
         handles.push(Arc::new(ShardHandle {
             tx,
@@ -176,9 +201,11 @@ async fn main() -> Result<()> {
     // ---- output task: owns every writer, dedupes boundary aircraft.
     // (Channels first; the task itself spawns after the router exists,
     // because the territory gate needs it.)
+    let out_counters = Arc::new(std::sync::Mutex::new(stats::Output::default()));
     {
         use std::io::Write;
         let gate_router = router.clone();
+        let out_counters = out_counters.clone();
         let publish = publish.clone();
         let mut csv = match &cli.write_csv {
             Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
@@ -213,13 +240,16 @@ async fn main() -> Result<()> {
                         // solve is the balanced one.
                         if let Some(owner) = gate_router.owner_of_point(row.lat, row.lon) {
                             if owner != row.shard {
+                                out_counters.lock().unwrap().territory += 1;
                                 continue;
                             }
                         }
                         let key = (row.icao.0, (row.stamp * 10.0) as i64);
                         if recent.contains_key(&key) {
+                            out_counters.lock().unwrap().twin += 1;
                             continue; // boundary twin
                         }
+                        out_counters.lock().unwrap().published += 1;
                         recent.insert(key, ());
                         order.push_back(key);
                         while order.len() > 4096 {
@@ -243,40 +273,66 @@ async fn main() -> Result<()> {
     }
 
     // Stats every 10 s, aggregated across shards: the partition's load
-    // gate reads them each time; the stdout line follows --status-interval.
+    // gate reads them each time; the stdout lines follow --status-interval,
+    // and stats.json in the work dir carries the same counters as data.
     {
         let router = router.clone();
         let status_every = cli.status_interval;
+        let out_counters = out_counters.clone();
+        let stats_path = cli.work_dir.as_ref().map(|d| d.join("stats.json"));
+        if let Some(d) = &cli.work_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             let mut prev_sync: Vec<u64> = vec![0; router.all().len()];
             let mut last_status = std::time::Instant::now();
             loop {
                 tick.tick().await;
-                let (mut rx_n, mut sync_o, mut solved, mut rej) = (0usize, 0u64, 0u64, 0u64);
+                let mut rx_n = 0usize;
+                let mut total = stats::Counters::default();
                 for (i, sh) in router.all().iter().enumerate() {
                     let (otx, orx) = oneshot::channel();
                     if sh.tx.send(ShardMsg::Stats(otx)).await.is_ok() {
-                        if let Ok((a, b, c, d)) = orx.await {
+                        if let Ok((a, c)) = orx.await {
                             // Per-window rate feeds the partition's
                             // capacity gate.
+                            let b = c.intake.sync_obs;
                             sh.rate.store(
                                 b.saturating_sub(prev_sync[i]),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
                             prev_sync[i] = b;
                             rx_n += a;
-                            sync_o += b;
-                            solved += c;
-                            rej += d;
+                            total.merge(&c);
                         }
                     }
+                }
+                let out = out_counters.lock().unwrap().clone();
+                if let Some(p) = &stats_path {
+                    write_atomic(p, &total.json(&out, rx_n));
                 }
                 let due = status_every >= 0
                     && last_status.elapsed().as_secs_f64() >= status_every as f64 * 0.95;
                 if due {
                     last_status = std::time::Instant::now();
-                    println!("mlatd: rx={rx_n} sync_obs={sync_o} solved={solved} rejected={rej}");
+                    // The first line is the pre-0.5 one, with its meanings:
+                    // solved = Mode S fixes the shards accepted, rejected =
+                    // solver failures and gate rejections, ADS-B self-truth
+                    // candidates included. The lines after it say where
+                    // everything else went.
+                    println!(
+                        "mlatd: rx={rx_n} sync_obs={} solved={} rejected={}",
+                        total.intake.sync_obs,
+                        total.mlat.accepted + total.mlat3.accepted,
+                        total.mlat.rejected()
+                            + total.mlat3.rejected()
+                            + total.adsb.rejected()
+                            + total.adsb3.rejected()
+                    );
+                    for l in total.lines(&out) {
+                        println!("{l}");
+                    }
                 }
                 if std::env::var("MB_DEBUG_PARTITION").is_ok() {
                     for (lvl, y, x, sh, n) in router.partition_dump() {
@@ -1009,7 +1065,10 @@ async fn process_line_tx(
             })
             .await;
     } else if v.get("clock_reset").is_some() || v.get("clock_jump").is_some() {
-        let _ = shard.tx.send(ShardMsg::ClockReset(rx)).await;
+        // A decoder mode change carries the new clock's frequency
+        // ({"clock_reset":{"reason":..,"frequency":1000000000,..}}).
+        let freq = v["clock_reset"]["frequency"].as_f64();
+        let _ = shard.tx.send(ShardMsg::ClockReset(rx, freq)).await;
     }
     // seen/lost/heartbeat/rate_report/input_*: no state needed yet.
 }

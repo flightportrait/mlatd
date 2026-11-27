@@ -3,8 +3,11 @@
 //! - `crc24` (poly 0xFFF409); AP/PI application lives in the frame builders
 //! - `cpr`: airborne even/odd encode + NL function + global decode (used by
 //!   the mlatd server, the scorer, and tests)
-//! - `alt`: AC12/AC13 altitude encoding (25 ft Q-bit paths only)
-//! - `frames`: df17_airborne_position / df11 / df4 builders
+//! - `alt`: AC12/AC13 altitude encoding (25 ft Q-bit form; AC13 also in
+//!   the 100 ft Gillham form)
+//! - `frames`: df17_airborne_position / df11 / df4 builders, and the other
+//!   address-parity replies (DF 0, 5, 16, 20, 21)
+//! - `decode`: the inverse, for the server
 //!
 //! Validation: byte-exact reproduction of real captured frames (the
 //! canonical 40621D pair) and encode/decode round-trip tests.

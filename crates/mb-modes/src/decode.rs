@@ -1,6 +1,6 @@
 //! Frame decoding, the inverse of `frames`, for the mlatd server and for
-//! tooling. Only the paths the bench emits: DF17 airborne position, DF11,
-//! DF4 with Q-bit altitudes.
+//! tooling: DF17 airborne position (the sync source), and every reply an
+//! mlat-client forwards for multilateration (`parse_mlat`).
 
 use crate::{alt_ac12_decode, alt_ac13_decode, crc24};
 use mb_core::Icao;
@@ -59,6 +59,71 @@ pub fn parse_df4(f: &[u8]) -> Option<(Icao, Option<i32>)> {
     Some((icao, alt_ac13_decode(ac13)))
 }
 
+/// What the server needs from a frame an mlat-client sent as `mlat`: whose
+/// it is, and the altitude if the reply carries one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MlatFrame {
+    pub df: u8,
+    pub icao: Icao,
+    pub alt_ft: Option<i32>,
+}
+
+/// Parse any frame mlat-client forwards for multilateration. Its
+/// coordinator sends DF 0, 4, 5, 16, 20 and 21 of a wanted aircraft, and
+/// DF11; DF17/18 arrive when the server multilaterates ADS-B too.
+///
+/// DF 0/4/5/16/20/21 carry no address field: the parity is overlaid with
+/// it (AP), so the address is the CRC of the rest XOR the last 24 bits.
+/// That cannot be verified here; a damaged frame yields a wrong address,
+/// which no second receiver reports byte for byte, so it never forms a
+/// group. Altitude: the AC13 field of DF 0, 4, 16 and 20 (bits 20–32).
+/// DF5 and DF21 carry the identity code instead.
+///
+/// 0.4.9 took DF4 and DF11 only (all the bench emitted); on real traffic
+/// that dropped every ACAS reply (DF0/16), identity reply (DF5/21) and
+/// Comm-B reply (DF20/21), and with them the altitude of any aircraft no
+/// radar asked for it with DF4.
+pub fn parse_mlat(f: &[u8]) -> Option<MlatFrame> {
+    let df = df_of(f)?;
+    let (short, has_alt) = match df {
+        0 | 4 => (true, true),
+        5 => (true, false),
+        16 | 20 => (false, true),
+        21 => (false, false),
+        11 => {
+            return parse_df11(f).map(|icao| MlatFrame {
+                df,
+                icao,
+                alt_ft: None,
+            })
+        }
+        17 | 18 => {
+            if f.len() != 14 || crc24(f) != 0 {
+                return None;
+            }
+            return Some(MlatFrame {
+                df,
+                icao: Icao(((f[1] as u32) << 16) | ((f[2] as u32) << 8) | f[3] as u32),
+                alt_ft: None,
+            });
+        }
+        _ => return None,
+    };
+    if f.len() != if short { 7 } else { 14 } {
+        return None;
+    }
+    let n = f.len();
+    let ap = ((f[n - 3] as u32) << 16) | ((f[n - 2] as u32) << 8) | f[n - 1] as u32;
+    let icao = Icao((crc24(&f[..n - 3]) ^ ap) & 0xFF_FFFF);
+    let alt_ft = if has_alt {
+        let ac13 = (u16::from(f[2]) << 8 | u16::from(f[3])) & 0x1FFF;
+        alt_ac13_decode(ac13)
+    } else {
+        None
+    };
+    Some(MlatFrame { df, icao, alt_ft })
+}
+
 /// Downlink format of a raw frame, if length is plausible.
 pub fn df_of(f: &[u8]) -> Option<u8> {
     match f.len() {
@@ -100,6 +165,59 @@ mod tests {
         assert_eq!(parse_df4(&f), Some((Icao(0x3944F1), Some(21000))));
         let f = frames::df11(Icao(0x3944F1), 5);
         assert_eq!(parse_df11(&f), Some(Icao(0x3944F1)));
+    }
+
+    #[test]
+    fn every_reply_an_mlat_client_forwards_is_parsed() {
+        let icao = Icao(0x3944F1);
+        for df in [0u8, 4, 16, 20] {
+            let f = frames::surveillance_reply(df, icao, Some(21000), false).unwrap();
+            assert_eq!(f.len(), if df < 16 { 7 } else { 14 });
+            assert_eq!(
+                parse_mlat(&f),
+                Some(MlatFrame {
+                    df,
+                    icao,
+                    alt_ft: Some(21000)
+                }),
+                "DF{df}"
+            );
+        }
+        for df in [5u8, 21] {
+            let f = frames::surveillance_reply(df, icao, None, false).unwrap();
+            assert_eq!(
+                parse_mlat(&f),
+                Some(MlatFrame {
+                    df,
+                    icao,
+                    alt_ft: None
+                }),
+                "DF{df}"
+            );
+        }
+        let f = frames::df11(icao, 5);
+        assert_eq!(parse_mlat(&f).map(|m| (m.df, m.icao)), Some((11, icao)));
+        // The DF4 builder and the general one agree.
+        assert_eq!(
+            frames::df4(icao, 0, 21000).unwrap().to_vec(),
+            frames::surveillance_reply(4, icao, Some(21000), false).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_gillham_altitude_reply_gives_its_altitude() {
+        let f = frames::surveillance_reply(4, Icao(0x4B1234), Some(4500), true).unwrap();
+        assert_eq!(parse_mlat(&f).unwrap().alt_ft, Some(4500));
+        let f = frames::surveillance_reply(0, Icao(0x4B1234), Some(4530), true).unwrap();
+        assert_eq!(parse_mlat(&f).unwrap().alt_ft, Some(4500), "100-ft steps");
+    }
+
+    #[test]
+    fn frames_no_client_sends_are_refused() {
+        assert_eq!(parse_mlat(&[0xC0; 14]), None, "DF24");
+        assert_eq!(parse_mlat(&[0x20; 14]), None, "DF4 is 7 bytes long");
+        assert_eq!(parse_mlat(&[0xA0; 7]), None, "DF20 is 14 bytes long");
+        assert_eq!(parse_mlat(&[0x20; 5]), None);
     }
 
     #[test]

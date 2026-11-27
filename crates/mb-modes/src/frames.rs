@@ -115,6 +115,47 @@ pub fn df4(icao: Icao, fs: u8, alt_ft: i32) -> Option<[u8; 7]> {
     Some(f)
 }
 
+/// Any address-parity reply mlat-client forwards for multilateration:
+/// DF0 (ACAS short), DF4 (altitude), DF5 (identity), DF16 (ACAS long),
+/// DF20 (Comm-B altitude), DF21 (Comm-B identity). DF 0/4/16/20 need an
+/// altitude, in the 25-ft form or, with `gillham`, the 100-ft form of
+/// older encoders; DF 5/21 carry squawk 7000 and take none. The long
+/// formats get an empty 56-bit payload. None for another DF or an
+/// unencodable altitude.
+pub fn surveillance_reply(
+    df: u8,
+    icao: Icao,
+    alt_ft: Option<i32>,
+    gillham: bool,
+) -> Option<Vec<u8>> {
+    let long = match df {
+        0 | 4 | 5 => false,
+        16 | 20 | 21 => true,
+        _ => return None,
+    };
+    let low13: u32 = match df {
+        // Identity code 7000: A4 A2 A1 set in the ID13 layout.
+        5 | 21 => 0x0A80,
+        _ => {
+            let a = alt_ft?;
+            u32::from(if gillham {
+                alt::ac13_gillham(a)?
+            } else {
+                alt::ac13(a)?
+            })
+        }
+    };
+    let head: u32 = (u32::from(df) << 27) | low13;
+    let mut f = vec![0u8; if long { 14 } else { 7 }];
+    f[..4].copy_from_slice(&head.to_be_bytes());
+    let n = f.len();
+    let ap = crc24(&f[..n - 3]) ^ icao.0;
+    f[n - 3] = (ap >> 16) as u8;
+    f[n - 2] = (ap >> 8) as u8;
+    f[n - 1] = ap as u8;
+    Some(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

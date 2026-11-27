@@ -21,8 +21,15 @@ pub struct Solution {
     pub rms_s: f64,
     /// Covariance-derived horizontal position error estimate, meters:
     /// mlat-server's var_est = trace(cov) (mlattrack.py), horizontal block
-    /// only. This value gates publication.
+    /// only, scaled by the fit's own residuals. This value gates
+    /// publication (error ceiling, output rate). It is not the published
+    /// estimate: see `err_report_m`.
     pub err_est_m: f64,
+    /// χ² of the fit: the sum of squared residuals, each over its stated
+    /// timing error; and the spare equations it is spread over (n − 3, at
+    /// least 1). For the published error estimate (`err_report_m`).
+    pub chi2: f64,
+    pub dof: f64,
     /// Horizontal error the geometry and the stated timing errors allow,
     /// m: the same covariance, not rescaled by the fit's own residuals. A
     /// 4-receiver fit has one spare equation, so its rescaled estimate can
@@ -41,26 +48,68 @@ pub struct Solution {
     pub residuals_s: Vec<f64>,
 }
 
+/// Why a solve gave no fix; counted by reason (stats.rs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fail {
+    /// No convergence, or a fit residual above MAX_RMS_S.
+    Residual,
+    /// Degenerate geometry: the normal matrix does not invert.
+    Singular,
+    /// The mirror lobe fits as well as this one.
+    Ambiguous,
+}
+
 const MAX_ITER: u32 = 15;
 /// Accept only fits whose residual is physically credible: 3 µs ≈ 900 m of
 /// pseudorange scatter. Anything worse is a bad group or broken sync and is
 /// dropped, not published.
 pub const MAX_RMS_S: f64 = 3e-6;
 
+/// Weight of what is known beforehand in the published error estimate,
+/// in spare equations (see `Solution::err_report_m`). A 4-receiver fit is
+/// then four parts prior to one part its own residual; a 12-receiver fit
+/// mostly its residuals.
+const ERR_PRIOR_DOF: f64 = 4.0;
+
+impl Solution {
+    /// The error estimate that is published (CSV `err`, selftruth
+    /// `est_m`), m.
+    ///
+    /// `err_est_m` scales the geometry by this fit's own residuals over
+    /// its n − 3 spare equations. With four or five receivers that is one
+    /// or two numbers: its median sits under the true error even when the
+    /// stated timing errors are exactly right, a tenth of the time it is
+    /// under a quarter of it, and on real traffic (FP-479) the estimates
+    /// read 66 m where the fixes were 152 m out.
+    ///
+    /// This one starts from `prior_scale2`, how large the squared
+    /// residuals of these receivers have been running against their
+    /// stated timing errors (1 = as stated; State learns it per receiver
+    /// from every solve), and lets this fit's own residuals move it only
+    /// as far as their count supports. One small residual cannot make a
+    /// fix claim more than its receivers' clocks deliver; noisy clocks
+    /// raise the estimate of every fix they are in; a fit worse than its
+    /// receivers' usual still says so.
+    pub fn err_report_m(&self, prior_scale2: f64) -> f64 {
+        let scale2 = (ERR_PRIOR_DOF * prior_scale2 + self.chi2) / (ERR_PRIOR_DOF + self.dof);
+        scale2.sqrt() * self.err_geom_m
+    }
+}
+
 /// Robust entry point: full-set solve first; when the residual is worse than
 /// the clean-fit expectation and there are receivers to spare, retry leaving
 /// each one out and keep the best fit. mlat-server reaches the same end via
 /// timestamp clustering. The bench showed the failure this cures: 300 m
 /// error bursts caused by one receiver's sync noise in the solve.
-pub fn solve_robust(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution> {
+pub fn solve_robust(obs: &[Observation], alt_m: f64, init: Geodetic) -> Result<Solution, Fail> {
     let full = solve(obs, alt_m, init).and_then(|s| across_the_line(obs, alt_m, s));
     // LOO only when the full set actually failed or fit badly. The bench
     // rejected unconditional LOO (lab p90 38→73 m): an n−1 subset fits
     // 3 parameters to 4 points, so its rms is structurally small, and an
     // rms-based preference then picks worse geometry.
     let trigger = match &full {
-        Some(s) => s.rms_s > 0.5e-6,
-        None => true,
+        Ok(s) => s.rms_s > 0.5e-6,
+        Err(_) => true,
     };
     if !trigger || obs.len() < 5 {
         return full;
@@ -73,9 +122,9 @@ pub fn solve_robust(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<S
             .filter(|(i, _)| *i != skip)
             .map(|(_, o)| Observation { ..*o })
             .collect();
-        if let Some(s) = solve(&subset, alt_m, init) {
-            if best.as_ref().is_none_or(|b| s.rms_s < b.rms_s) {
-                best = Some(s);
+        if let Ok(s) = solve(&subset, alt_m, init) {
+            if best.as_ref().map_or(true, |b| s.rms_s < b.rms_s) {
+                best = Ok(s);
             }
         }
     }
@@ -105,19 +154,21 @@ const LOBE_AMBIGUOUS_FACTOR: f64 = 3.0;
 /// its timing errors predict is re-solved from the point mirrored across
 /// the receivers' principal axis, and the better fit kept. Two lobes that
 /// fit alike are an ambiguity the timing cannot resolve: no fix.
-fn across_the_line(obs: &[Observation], alt_m: f64, sol: Solution) -> Option<Solution> {
+fn across_the_line(obs: &[Observation], alt_m: f64, sol: Solution) -> Result<Solution, Fail> {
     let expected_rms =
         (obs.iter().map(|o| o.err_s * o.err_s).sum::<f64>() / obs.len() as f64).sqrt();
     if obs.len() > 4 && sol.rms_s <= LOBE_TEST_RMS_FACTOR * expected_rms {
-        return Some(sol);
+        return Ok(sol);
     }
-    let mirror = mirror_across_receivers(obs, &sol.pos)?;
-    let Some(other) = solve(obs, alt_m, mirror) else {
-        return Some(sol);
+    let Some(mirror) = mirror_across_receivers(obs, &sol.pos) else {
+        return Err(Fail::Singular);
+    };
+    let Ok(other) = solve(obs, alt_m, mirror) else {
+        return Ok(sol);
     };
     // The re-solve may just come back to the same lobe.
     if other.pos.haversine_m(&sol.pos) < 3.0 * sol.err_geom_m.max(other.err_geom_m).max(100.0) {
-        return Some(sol);
+        return Ok(sol);
     }
     let (good, bad) = if other.rms_s < sol.rms_s {
         (other, sol)
@@ -125,9 +176,9 @@ fn across_the_line(obs: &[Observation], alt_m: f64, sol: Solution) -> Option<Sol
         (sol, other)
     };
     if bad.rms_s < LOBE_AMBIGUOUS_FACTOR * good.rms_s {
-        return None;
+        return Err(Fail::Ambiguous);
     }
-    Some(good)
+    Ok(good)
 }
 
 /// `p` reflected across the receivers' principal axis (the line through
@@ -176,9 +227,62 @@ fn mirror_across_receivers(obs: &[Observation], p: &Geodetic) -> Option<Geodetic
     })
 }
 
-pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution> {
-    if obs.len() < 4 {
-        return None;
+/// Every position three receivers' arrival times allow at this altitude.
+///
+/// Three arrivals and a fixed altitude are three equations for three
+/// unknowns: there is no residual to judge a solution by, and there are
+/// up to two solutions (two hyperbolas on the altitude surface cross
+/// twice). Gauss-Newton finds the one nearest its start. This starts
+/// from `init`, from the receivers' centroid, from each receiver, and
+/// from every solution found mirrored across each line between two
+/// receivers and across their principal axis, and returns the distinct
+/// exact solutions. Choosing between them is the caller's business
+/// (State::solve_three: radio range, then the track).
+pub fn solve_three(obs: &[Observation], alt_m: f64, init: Geodetic) -> Vec<Solution> {
+    /// A converged three-receiver solve fits to rounding error; anything
+    /// else stopped in a local minimum and is no solution.
+    const EXACT_RMS_S: f64 = 5e-9;
+    /// Solutions closer together than this are one solution.
+    const DISTINCT_M: f64 = 500.0;
+    const MAX_STARTS: usize = 24;
+    if obs.len() != 3 {
+        return Vec::new();
+    }
+    let n = obs.len() as f64;
+    let centroid = Ecef {
+        x: obs.iter().map(|o| o.rx.x).sum::<f64>() / n,
+        y: obs.iter().map(|o| o.rx.y).sum::<f64>() / n,
+        z: obs.iter().map(|o| o.rx.z).sum::<f64>() / n,
+    }
+    .to_geodetic();
+    let mut starts: Vec<Geodetic> = vec![init, centroid];
+    starts.extend(obs.iter().map(|o| o.rx.to_geodetic()));
+    let mut found: Vec<Solution> = Vec::new();
+    let mut i = 0;
+    while i < starts.len() && i < MAX_STARTS {
+        let start = Geodetic { alt_m, ..starts[i] };
+        i += 1;
+        let Ok(s) = solve(obs, alt_m, start) else {
+            continue;
+        };
+        if s.rms_s > EXACT_RMS_S || found.iter().any(|f| f.pos.haversine_m(&s.pos) < DISTINCT_M) {
+            continue;
+        }
+        let pairs = [[obs[0], obs[1]], [obs[1], obs[2]], [obs[0], obs[2]]];
+        starts.extend(
+            pairs
+                .iter()
+                .filter_map(|p| mirror_across_receivers(p, &s.pos)),
+        );
+        starts.extend(mirror_across_receivers(obs, &s.pos));
+        found.push(s);
+    }
+    found
+}
+
+pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Result<Solution, Fail> {
+    if obs.len() < 3 {
+        return Err(Fail::Singular);
     }
     let mut lat = init.lat_deg;
     let mut lon = init.lon_deg;
@@ -219,7 +323,7 @@ pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution
                 jtr[a] -= ji[a] * r[i];
             }
         }
-        let step = solve3(&jtj, &jtr)?;
+        let step = solve3(&jtj, &jtr).ok_or(Fail::Singular)?;
         // Clamp: no step larger than ~1 degree / 1 ms — divergence guard.
         let (sl, so, st) = (
             step[0].clamp(-1.0, 1.0),
@@ -234,7 +338,7 @@ pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution
         }
     }
     if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 {
-        return None;
+        return Err(Fail::Residual);
     }
     // The loop measures the residual before each step, so a run that ends
     // on its iteration cap has never checked where its last step (up to a
@@ -242,7 +346,7 @@ pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution
     let final_resid = residuals(obs, lat, lon, alt_m, t_tx);
     let rms = (final_resid.iter().map(|x| x * x).sum::<f64>() / final_resid.len() as f64).sqrt();
     if rms > MAX_RMS_S {
-        return None;
+        return Err(Fail::Residual);
     }
     // Longitude leaves the solve unwrapped (a warm start at 179.99° can step
     // past 180°); published positions stay in [-180, 180).
@@ -254,9 +358,10 @@ pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution
     // those (mlattrack.py "this result is suspect") and this solver does too.
     let r = residuals_w(obs, lat, lon, alt_m, t_tx);
     let dof = (obs.len() as f64 - 3.0).max(1.0);
-    let sigma2 = r.iter().map(|x| x * x).sum::<f64>() / dof;
+    let chi2 = r.iter().map(|x| x * x).sum::<f64>();
+    let sigma2 = chi2 / dof;
     let jtj = normal_matrix(obs, lat, lon, alt_m, t_tx);
-    let cov = invert3(&jtj)?;
+    let cov = invert3(&jtj).ok_or(Fail::Singular)?;
     let m_per_deg_lat = 111_320.0;
     let m_per_deg_lon = 111_320.0 * lat.to_radians().cos().max(0.05);
     let geom_m2 =
@@ -264,7 +369,7 @@ pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution
     let err_est_m = (sigma2 * geom_m2).abs().sqrt();
     let err_geom_m = geom_m2.abs().sqrt();
 
-    Some(Solution {
+    Ok(Solution {
         pos: Geodetic {
             lat_deg: lat,
             lon_deg: lon,
@@ -272,6 +377,8 @@ pub fn solve(obs: &[Observation], alt_m: f64, init: Geodetic) -> Option<Solution
         },
         rms_s: rms,
         err_est_m,
+        chi2,
+        dof,
         err_geom_m,
         iterations: iters,
         t_tx,
@@ -508,10 +615,139 @@ mod tests {
             "the wrong lobe fits to the noise floor: rms {}",
             s.rms_s
         );
-        assert!(
-            solve_robust(&obs, truth.alt_m, wrong).is_none(),
+        assert_eq!(
+            solve_robust(&obs, truth.alt_m, wrong).err(),
+            Some(Fail::Ambiguous),
             "both lobes fit alike"
         );
+    }
+
+    /// Four receivers, timing noise as stated, many draws: the published
+    /// estimate must not sit under the true error. The fit-scaled one
+    /// does: with one spare equation its median is 0.8 of the true median
+    /// (and a tenth of the time under a quarter of it).
+    #[test]
+    fn a_four_receiver_estimate_is_not_overconfident() {
+        let truth = Geodetic {
+            lat_deg: 47.25,
+            lon_deg: -1.40,
+            alt_m: 6400.0,
+        };
+        let te = truth.to_ecef();
+        let rxs = [
+            (47.2181, -1.5528, 40.0),
+            (47.4802, -1.0511, 85.0),
+            (46.9433, -1.1002, 60.0),
+            (47.0821, -2.0107, 25.0),
+        ];
+        let sigma = 150e-9;
+        let mut seed = 99u64;
+        let mut gauss = || {
+            // Sum of 12 uniforms: near enough to a unit normal.
+            let mut s = -6.0;
+            for _ in 0..12 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                s += (seed >> 11) as f64 / (1u64 << 53) as f64;
+            }
+            s
+        };
+        let (mut true_err, mut fit_est, mut report_est) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..400 {
+            let obs: Vec<Observation> = rxs
+                .iter()
+                .map(|&(la, lo, al)| {
+                    let r = Geodetic {
+                        lat_deg: la,
+                        lon_deg: lo,
+                        alt_m: al,
+                    }
+                    .to_ecef();
+                    let d =
+                        ((te.x - r.x).powi(2) + (te.y - r.y).powi(2) + (te.z - r.z).powi(2)).sqrt();
+                    Observation {
+                        rx: r,
+                        t_s: 5.0 + d / C_MPS + sigma * gauss(),
+                        err_s: sigma,
+                    }
+                })
+                .collect();
+            let s = solve(&obs, truth.alt_m, truth).expect("solves");
+            true_err.push(s.pos.haversine_m(&truth));
+            fit_est.push(s.err_est_m);
+            report_est.push(s.err_report_m(1.0));
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let (t, f, r) = (
+            median(&mut true_err),
+            median(&mut fit_est),
+            median(&mut report_est),
+        );
+        assert!(f < 0.9 * t, "the fit-scaled estimate reads low: {f} vs {t}");
+        assert!(
+            r >= t && r < 2.0 * t,
+            "published {r} m against a true {t} m"
+        );
+    }
+
+    /// Three receivers at a fixed altitude: an exact fit, and where a
+    /// second position fits as well, both are returned.
+    #[test]
+    fn three_receivers_give_every_position_that_fits() {
+        let rxs = [(47.0, -1.5, 40.0), (47.5, -1.0, 40.0), (46.6, -0.9, 40.0)];
+        let arrivals = |truth: &Geodetic| -> Vec<Observation> {
+            let te = truth.to_ecef();
+            rxs.iter()
+                .map(|&(la, lo, al)| {
+                    let r = Geodetic {
+                        lat_deg: la,
+                        lon_deg: lo,
+                        alt_m: al,
+                    }
+                    .to_ecef();
+                    let d =
+                        ((te.x - r.x).powi(2) + (te.y - r.y).powi(2) + (te.z - r.z).powi(2)).sqrt();
+                    Observation {
+                        rx: r,
+                        t_s: 7.0 + d / C_MPS,
+                        err_s: 100e-9,
+                    }
+                })
+                .collect()
+        };
+        let start = Geodetic {
+            lat_deg: 47.0,
+            lon_deg: -1.5,
+            alt_m: 6096.0,
+        };
+        // Inside the triangle: one position.
+        let inside = Geodetic {
+            lat_deg: 47.05,
+            lon_deg: -1.15,
+            alt_m: 6096.0,
+        };
+        let found = solve_three(&arrivals(&inside), inside.alt_m, start);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].pos.haversine_m(&inside) < 1.0 && found[0].rms_s < 1e-9);
+        // Behind a corner: two, the true one among them.
+        let behind = Geodetic {
+            lat_deg: 47.2,
+            lon_deg: -1.7,
+            alt_m: 6096.0,
+        };
+        let found = solve_three(&arrivals(&behind), behind.alt_m, start);
+        assert_eq!(found.len(), 2);
+        let mut off: Vec<f64> = found.iter().map(|s| s.pos.haversine_m(&behind)).collect();
+        off.sort_by(f64::total_cmp);
+        assert!(off[0] < 1.0 && off[1] > 20_000.0, "{off:?}");
+        // Four receivers are not this function's business.
+        let mut four = arrivals(&inside);
+        four.push(four[0]);
+        assert!(solve_three(&four, inside.alt_m, start).is_empty());
     }
 
     /// With 100 ns timing noise the solve should land within ~100 m and

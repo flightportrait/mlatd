@@ -4,6 +4,7 @@
 
 use crate::clocksync::PairModel;
 use crate::solve::{self, Observation};
+use crate::stats::{Counters, Funnel};
 use crate::track::TrackFilter;
 use mb_core::{Ecef, Geodetic, Icao, C_MPS};
 use std::collections::{HashMap, VecDeque};
@@ -65,6 +66,15 @@ struct Track {
     /// does not hold back the next frame, which more receivers may have
     /// heard.
     last_gated_attempt_scaled: f64,
+    /// Last attempt at a three-receiver solve, kept apart for the same
+    /// reason: most are refused, and one must never cost the aircraft a
+    /// frame more receivers heard (sharing the gated stamp took 8 % of the
+    /// valley scenario's fixes, every one a 4-receiver solve).
+    last_three_attempt_scaled: f64,
+    /// Last accepted fix from four receivers or more. A three-receiver
+    /// solve is not attempted within THREE_RX_QUIET_S of one: it fills
+    /// gaps, it does not compete with better fixes for the output rate.
+    last_full_time_scaled: f64,
     /// Consecutive speed-gate rejections. A long run means the track itself
     /// is wrong (locked onto an early bad fix); the gate then resets the
     /// track instead of suppressing a correct stream.
@@ -85,6 +95,9 @@ struct Group {
     /// at insertion). The insertion stamp is stored because one content key
     /// can hold several distinct transmissions; see solve_group.
     entries: Vec<(usize, f64, f64)>,
+    /// For an ADS-B frame multilaterated for self-truth: the position this
+    /// very frame carries, which is what its fix is scored against.
+    claimed: Option<Geodetic>,
 }
 
 /// Learned per-receiver systematic timing bias (not an mlat-server port).
@@ -102,6 +115,12 @@ struct RxBias {
     /// sensors at ~0.5 %.
     mad_s: f64,
     n: u32,
+    /// How large this receiver's squared solve residuals run against its
+    /// stated timing error, less 1 (so a new receiver starts at "as
+    /// stated"): a slow average over every solve it is in, each residual
+    /// scaled up for the share the fit absorbed. It scales the published
+    /// error estimate (Solution::err_report_m), never the solve weights.
+    excess_var: f64,
 }
 
 const QUARANTINE_MAD_S: f64 = 1.5e-6;
@@ -156,17 +175,28 @@ struct AcLog {
     /// newest, and never fewer than the last two (heading and speed). The
     /// 4-receiver gate fits the aircraft's motion to them.
     fixes: VecDeque<Fix>,
+    /// Fixes published with a track velocity (aircraft.json's
+    /// mlat_kalman_count).
+    results_tracked: u64,
+    /// (scaled time, altitude ft) as the aircraft reported it, the last
+    /// VRATE_WINDOW_S: the vertical rate is fitted to these.
+    alts: VecDeque<(f64, i32)>,
     /// receiver slot → last scaled time it reported an mlat frame.
     rx_mlat: HashMap<usize, f64>,
     /// receiver slot → last scaled time it reported a sync pair.
     rx_sync: HashMap<usize, f64>,
 }
 
-/// A published fix as the track remembers it.
+/// An accepted fix (published or held back) as the track remembers it.
 #[derive(Clone, Copy)]
 struct Fix {
-    /// Scaled time it was published.
+    /// Scaled time it was accepted.
     t: f64,
+    /// Scaled time of the transmission it was solved from (the stamp the
+    /// outputs carry). `t` trails it by the grouping window and whatever
+    /// the feeders' batching added, up to a second; the velocity is fitted
+    /// against this one.
+    stamp: f64,
     pos: Geodetic,
     /// The fix's error, m: the larger of the solver's two estimates.
     err_m: f64,
@@ -195,6 +225,86 @@ const MAX_ACCEL_MPS2: f64 = 15.0;
 /// A track this long without a fix has starved; nothing gates against it.
 const TRACK_STALE_S: f64 = 30.0;
 
+/// Fixes kept for the velocity fit. Longer than the gate's window: a
+/// velocity read from 10 s of 150 m fixes is good to 30 kt, from 20 s to
+/// 10 kt. Used when the 10 s window does not pin the velocity; a turning
+/// aircraft does not fit a 20 s line, and the fit says so
+/// (VEL_MAX_MISFIT).
+const VEL_WINDOW_S: f64 = 20.0;
+/// Fewest fixes a track velocity is read from.
+const VEL_MIN_FIXES: usize = 3;
+/// The track is established when the fit knows the velocity to this, m/s
+/// per axis (1σ). Looser than what is worth publishing as a velocity:
+/// the question here is whether the fixes line up, and poor fixes (300 m)
+/// need 20 s to pin a velocity to 15 m/s. Measured on the field scenario,
+/// --hold-back at 15 m/s cost 26 % of the fixes, at 40 m/s 9 %, for the
+/// same share of fixes over 1 km out (3.4 % and 3.2 %, against 4.6 %
+/// with nothing held); with no limit it held back almost nothing bad.
+const TRACK_MAX_SIGMA_MPS: f64 = 40.0;
+/// A velocity is published when the fit knows it to this, m/s per axis
+/// (1σ; 15 m/s is 30 kt, or 4° of track at 400 kt).
+const VEL_MAX_SIGMA_MPS: f64 = 15.0;
+/// How far the fixes may sit off the fitted line, as a multiple (rms) of
+/// their own errors, before the line is not a track.
+const VEL_MAX_MISFIT: f64 = 2.5;
+/// Altitude reports kept for the vertical rate, and the shortest span of
+/// them it is read from: altitudes come in 25 ft or 100 ft steps, and one
+/// step over a second or two is thousands of feet per minute.
+const VRATE_WINDOW_S: f64 = 20.0;
+const VRATE_MIN_SPAN_S: f64 = 8.0;
+/// A fix from this many receivers or fewer has no spare equation worth
+/// the name (altitude fixed, three unknowns): it is what --hold-back holds
+/// until the track is established.
+const HOLD_MAX_RECEIVERS: usize = 4;
+
+/// The aircraft's last altitude report may be this old for a
+/// three-receiver fix. At 3000 ft/min it has moved 150 m in that time,
+/// the size of ALT_SIGMA_M.
+const ALT_MAX_AGE_3RX_S: f64 = 10.0;
+/// Pressure altitude against height above the ellipsoid, 1σ, m. The
+/// difference is the weather (a 10 hPa pressure deviation is 80 m near
+/// the ground, a 10 °C temperature deviation 4 % of the height: 400 m at
+/// 10 km) plus the geoid (up to 100 m); 150 m is a middling day. The
+/// four-receiver solve makes the same substitution.
+const ALT_SIGMA_M: f64 = 150.0;
+/// A three-receiver solve waits this long after an accepted fix from four
+/// receivers or more.
+const THREE_RX_QUIET_S: f64 = 2.0;
+/// Largest error bound (layout, timing and altitude together, 1σ) a
+/// three-receiver fix may have. Measured on the field scenario, where
+/// 1.4 to 1.7 % of the fixes from four receivers or more are over 1 km
+/// out: of the three-receiver fixes published under a bound of 1000 m,
+/// 2.8 % were; under 400 m, 2.0 %; under 300 m, 0.6 %. ADS-B aircraft
+/// solved from three receivers and scored against their own positions
+/// (no track, no gate but this one) say the same: 5.4 %, 3.4 % under
+/// 500 m, 1.6 % under 300 m.
+const MAX_ERR_3RX_M: f64 = 300.0;
+
+/// True when a receiver at `rx` can hear an aircraft at `p`: inside the
+/// 4/3-earth radio horizon for the two heights, with a fifth and 30 km to
+/// spare for ducting and for a receiver's altitude being its antenna's,
+/// and inside RESULT_RANGE_M.
+fn within_radio_range(rx: &Geodetic, p: &Geodetic) -> bool {
+    let horizon_m = 4_120.0 * (rx.alt_m.max(0.0).sqrt() + p.alt_m.max(0.0).sqrt());
+    rx.haversine_m(p) <= (1.2 * horizon_m + 30_000.0).min(RESULT_RANGE_M)
+}
+
+/// What the fitted track says about an aircraft at its newest fix.
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    /// Ground speed, m/s, and track over the ground, degrees from north.
+    gs_mps: f64,
+    track_deg: f64,
+    /// North and east components, m/s (result messages carry these).
+    vn_mps: f64,
+    ve_mps: f64,
+    /// The fitted position at the newest fix and its 1σ, m.
+    pos: Geodetic,
+    sigma_m: f64,
+    /// 1σ of the velocity, m/s per axis.
+    sigma_v_mps: f64,
+}
+
 /// A fix's error for the track, m. The rescaled estimate alone can come
 /// out near zero on a 4-receiver fit; the geometry's bounds it.
 fn fix_err_m(sol: &solve::Solution) -> f64 {
@@ -221,15 +331,22 @@ impl Published {
 }
 
 pub struct State {
+    /// --hold-back: a fix from HOLD_MAX_RECEIVERS receivers or fewer is
+    /// published only once the aircraft's track is established. Off in
+    /// State::new (the unit tests of the gates publish first fixes); main
+    /// sets it from the flag, whose default is on.
+    pub hold_back: bool,
+    /// --min-receivers: 3 solves a frame three receivers heard, at the
+    /// altitude the aircraft reports; 4 needs four. 4 in State::new, so
+    /// the unit tests of the four-receiver path see only that path; main
+    /// sets it from the flag.
+    pub min_receivers: usize,
     /// This shard's index, carried on every emitted fix for the output
     /// task's territory gate.
     shard_id: usize,
     /// Where finished rows go (the output task owns all writers and fan-out;
     /// shards never touch files). Lossy try_send: the solver never blocks.
     out: Option<tokio::sync::mpsc::Sender<crate::shard::OutMsg>>,
-    /// Last CPR-decoded position per ADS-B aircraft + output-clock stamp —
-    /// the self-truth reference (the aircraft's own broadcast position).
-    adsb_pos: HashMap<Icao, (Geodetic, f64)>,
     pub mlat_adsb: bool,
     /// Min-tracked offset between the output clock and the reference
     /// receiver's clock. Results are stamped from the solved reference time
@@ -255,6 +372,10 @@ pub struct State {
     by_user: HashMap<String, usize>,
     reference: Option<usize>,
     pairs: HashMap<(usize, usize), PairModel>,
+    /// Per receiver slot, the slots it holds pair models with: the clock
+    /// graph's adjacency, so a conversion can be routed through a
+    /// receiver outside the group without scanning every pair.
+    peers: Vec<Vec<usize>>,
     syncpoints: HashMap<(String, String), SyncPoint>,
     groups: HashMap<String, Group>,
     alts_ft: HashMap<Icao, i32>,
@@ -269,9 +390,8 @@ pub struct State {
     t0_unix: f64,
     time_scale: f64,
     last_expire: Instant,
-    pub stats_solved: u64,
-    pub stats_rejected: u64,
-    pub stats_sync_obs: u64,
+    /// Where messages and candidate fixes went, by reason (stats.rs).
+    pub counters: Counters,
 }
 
 impl State {
@@ -283,9 +403,10 @@ impl State {
         epoch: (f64, Instant),
     ) -> Self {
         State {
+            hold_back: false,
+            min_receivers: 4,
             shard_id,
             out: None,
-            adsb_pos: HashMap::new(),
             stamp_offset: HashMap::new(),
             mlat_adsb,
             emit_filtered,
@@ -300,6 +421,7 @@ impl State {
             by_user: HashMap::new(),
             reference: None,
             pairs: HashMap::new(),
+            peers: Vec::new(),
             syncpoints: HashMap::new(),
             groups: HashMap::new(),
             alts_ft: HashMap::new(),
@@ -312,9 +434,7 @@ impl State {
             t0_real: epoch.1,
             time_scale,
             last_expire: Instant::now(),
-            stats_solved: 0,
-            stats_rejected: 0,
-            stats_sync_obs: 0,
+            counters: Counters::default(),
         }
     }
 
@@ -322,10 +442,69 @@ impl State {
         self.out = Some(tx);
     }
 
-    fn emit(&self, msg: crate::shard::OutMsg) {
+    fn emit(&mut self, msg: crate::shard::OutMsg) {
         if let Some(tx) = &self.out {
-            let _ = tx.try_send(msg); // lossy by design under output pressure
+            // Lossy by design under output pressure, and counted.
+            if tx.try_send(msg).is_err() {
+                self.counters.queue_full += 1;
+            }
         }
+    }
+
+    /// The counter set a group belongs to: Mode S targets, or ADS-B frames
+    /// multilaterated for self-truth.
+    fn funnel(&mut self, df17: bool, three: bool) -> &mut Funnel {
+        match (df17, three) {
+            (false, false) => &mut self.counters.mlat,
+            (false, true) => &mut self.counters.mlat3,
+            (true, false) => &mut self.counters.adsb,
+            (true, true) => &mut self.counters.adsb3,
+        }
+    }
+
+    /// An altitude the aircraft reported: the one solves are done at, and
+    /// a sample of the history the vertical rate is fitted to and a
+    /// three-receiver fix checks the age of. One sample per change or
+    /// half second (every receiver reports the same reply).
+    fn note_altitude(&mut self, icao: Icao, alt_ft: i32, at_scaled: f64) {
+        self.alts_ft.insert(icao, alt_ft);
+        let hist = &mut self.ac_log.entry(icao).or_default().alts;
+        if hist
+            .back()
+            .is_none_or(|&(t, a)| a != alt_ft || at_scaled - t >= 0.5)
+        {
+            hist.push_back((at_scaled, alt_ft));
+        }
+        while hist
+            .front()
+            .is_some_and(|&(t, _)| at_scaled - t > VRATE_WINDOW_S)
+        {
+            hist.pop_front();
+        }
+    }
+
+    /// The counters with the gauges filled in (pair models and synced
+    /// receivers as of now).
+    pub fn counters_now(&self) -> Counters {
+        let mut c = self.counters.clone();
+        let mut usable_peers = vec![0u32; self.receivers.len()];
+        for ((a, b), pm) in &self.pairs {
+            if !self.alive[*a] || !self.alive[*b] {
+                continue;
+            }
+            c.pairs += 1;
+            if pm.usable() {
+                c.pairs_usable += 1;
+                usable_peers[*a] += 1;
+            }
+        }
+        for (rx, n) in usable_peers.iter().enumerate() {
+            if self.alive[rx] {
+                c.rx_synced += u64::from(*n >= 1);
+                c.rx_synced3 += u64::from(*n >= 3);
+            }
+        }
+        c
     }
 
     /// The server's output clock: real time, scaled. At time_scale 1 this is
@@ -410,6 +589,7 @@ impl State {
         let idx = match self.free_slots.pop() {
             Some(i) => {
                 self.receivers[i] = info;
+                self.peers[i].clear();
                 self.rx_bias[i] = RxBias::default();
                 self.rx_sync[i] = (0.0, 0.0);
                 self.rx_log[i] = log;
@@ -419,6 +599,7 @@ impl State {
             }
             None => {
                 self.receivers.push(info);
+                self.peers.push(Vec::new());
                 self.rx_bias.push(RxBias::default());
                 self.rx_sync.push((0.0, 0.0));
                 self.rx_log.push(log);
@@ -445,7 +626,7 @@ impl State {
         }
         let rx = r.idx;
         self.alive[rx] = false;
-        self.pairs.retain(|(a, b), _| *a != rx && *b != rx);
+        self.drop_pairs(rx);
         self.forget_pending(rx);
         for a in self.ac_log.values_mut() {
             a.rx_mlat.remove(&rx);
@@ -465,12 +646,36 @@ impl State {
         r.idx < self.receivers.len() && self.alive[r.idx] && self.gens[r.idx] == r.gen
     }
 
-    pub fn clock_reset(&mut self, r: RxRef) {
+    /// The receiver's clock is not the one it was: a jump, an epoch
+    /// rollover, or a decoder that changed mode. In the last case the
+    /// client names the new clock's frequency. mlat-client starts in its
+    /// default mode and reports what the Beast stream turns out to be
+    /// ("Decoder mode changed to RADARCAPE", 1 GHz) a moment after the
+    /// handshake, which only carried the configured type; 0.4.9 ignored
+    /// the frequency and read such a receiver's nanoseconds as 12 MHz
+    /// counts, so none of its pair models ever held.
+    pub fn clock_reset(&mut self, r: RxRef, freq_hz: Option<f64>) {
         if !self.live(r) {
             return;
         }
-        self.pairs.retain(|(a, b), _| *a != r.idx && *b != r.idx);
+        if let Some(f) = freq_hz.filter(|f| (1e6..=1e10).contains(f)) {
+            let info = &mut self.receivers[r.idx];
+            info.freq_hz = f;
+            // 1 GHz is the GPS-disciplined Radarcape clock.
+            info.gps = f == 1e9;
+            info.jitter_s = if info.gps { 30e-9 } else { 150e-9 };
+        }
+        self.counters.intake.clock_resets += 1;
+        self.drop_pairs(r.idx);
         self.forget_pending(r.idx);
+    }
+
+    /// Forget every pair model of a slot, and its place in the clock graph.
+    fn drop_pairs(&mut self, rx: usize) {
+        self.pairs.retain(|(a, b), _| *a != rx && *b != rx);
+        for peer in std::mem::take(&mut self.peers[rx]) {
+            self.peers[peer].retain(|p| *p != rx);
+        }
     }
 
     /// Drop a slot's in-flight timestamps (sync points up to 4 s, groups
@@ -502,16 +707,20 @@ impl State {
             return;
         }
         let rx = r.idx;
+        self.counters.intake.sync_msgs += 1;
         let (Ok(em), Ok(om)) = (hex::decode(em_hex), hex::decode(om_hex)) else {
+            self.counters.intake.sync_invalid += 1;
             return;
         };
         let (Some(de), Some(do_)) = (
             mb_modes::decode::parse_df17_airborne(&em),
             mb_modes::decode::parse_df17_airborne(&om),
         ) else {
+            self.counters.intake.sync_invalid += 1;
             return;
         };
         if de.icao != do_.icao || de.odd || !do_.odd {
+            self.counters.intake.sync_invalid += 1;
             return;
         }
         self.rx_log[rx].msgs += 1;
@@ -529,6 +738,7 @@ impl State {
             mb_modes::cpr::global_decode_airborne(even, odd, false),
             mb_modes::cpr::global_decode_airborne(even, odd, true),
         ) else {
+            self.counters.intake.sync_invalid += 1;
             return;
         };
         let alt_m = de.alt_ft.unwrap_or(0) as f64 * 0.3048;
@@ -551,26 +761,26 @@ impl State {
         let to = ot / freq - dist(&rxe, &pos_o) / C_MPS;
 
         if let Some(alt) = de.alt_ft {
-            self.alts_ft.insert(de.icao, alt);
+            self.note_altitude(de.icao, alt, at_scaled);
         }
-        // Self-truth reference: what the aircraft itself claims.
-        let stamp = at_scaled;
-        self.adsb_pos.insert(
-            de.icao,
-            (
-                Geodetic {
-                    lat_deg: pe.0,
-                    lon_deg: pe.1,
-                    alt_m,
-                },
-                stamp,
-            ),
-        );
         if self.mlat_adsb {
             // Feed the even DF17 into the mlat grouping path as well: its
             // per-receiver timestamps make ADS-B aircraft multilateratable,
             // and their broadcast position scores the solve (selftruth.csv).
-            self.on_mlat(r, et, em_hex, at_scaled);
+            // The reference is the position this frame carries. 0.4.9
+            // scored against the newest position the aircraft had
+            // broadcast by the time the group was solved, a window later:
+            // a different message, up to a second (250 m at jet speed) on.
+            // The self-truth error then read above the true one (lab: p90
+            // 160 m against 38 m on the Mode S targets of the same sky).
+            self.group_frame(r, et, em_hex, at_scaled);
+            if let Some(g) = self.groups.get_mut(em_hex) {
+                g.claimed = Some(Geodetic {
+                    lat_deg: pe.0,
+                    lon_deg: pe.1,
+                    alt_m,
+                });
+            }
         }
 
         let sp = self
@@ -595,7 +805,15 @@ impl State {
                 continue;
             }
             for (a, b, ta, tb) in [(rx, rx2, te, te2), (rx, rx2, to, to2)] {
-                let ok = self.pairs.entry((a, b)).or_default().push(ta, tb);
+                if !self.pairs.contains_key(&(a, b)) {
+                    self.peers[a].push(b);
+                    self.peers[b].push(a);
+                }
+                let fwd = self.pairs.entry((a, b)).or_default();
+                let ok = fwd.push(ta, tb);
+                if !ok && fwd.is_empty() {
+                    self.counters.intake.pair_resets += 1;
+                }
                 self.pairs.entry((b, a)).or_default().push(tb, ta);
                 let slot = &mut self.rx_sync[rx];
                 let a = self.ac_log.entry(de.icao).or_default();
@@ -605,44 +823,63 @@ impl State {
                 } else {
                     slot.1 += 1.0;
                     a.sync_bad += 1.0;
+                    self.counters.intake.sync_outliers += 1;
                 }
-                self.stats_sync_obs += 1;
+                self.counters.intake.sync_obs += 1;
             }
         }
     }
 
-    /// An mlat message: group identical frames across receivers.
+    /// An mlat message from a receiver.
     pub fn on_mlat(&mut self, r: RxRef, t_counts: f64, m_hex: &str, at_scaled: f64) {
+        if self.live(r) {
+            self.counters.intake.mlat_msgs += 1;
+            self.group_frame(r, t_counts, m_hex, at_scaled);
+        }
+    }
+
+    /// Group identical frames across receivers: `mlat` messages, and the
+    /// even frame of each sync pair when ADS-B is multilaterated too.
+    fn group_frame(&mut self, r: RxRef, t_counts: f64, m_hex: &str, at_scaled: f64) {
         if !self.live(r) {
             return;
         }
         let rx = r.idx;
-        let Ok(m) = hex::decode(m_hex) else { return };
-        let icao = match mb_modes::decode::df_of(&m) {
-            Some(17) => {
-                if !self.mlat_adsb {
-                    return;
-                }
-                match mb_modes::decode::parse_df17_airborne(&m) {
-                    Some(d) => d.icao,
-                    None => return,
-                }
-            }
-            Some(4) => {
-                let Some((icao, alt)) = mb_modes::decode::parse_df4(&m) else {
-                    return;
-                };
-                if let Some(a) = alt {
-                    self.alts_ft.insert(icao, a);
-                }
-                icao
-            }
-            Some(11) => match mb_modes::decode::parse_df11(&m) {
-                Some(i) => i,
-                None => return,
-            },
-            _ => return,
+        let Ok(m) = hex::decode(m_hex) else {
+            self.counters.intake.mlat_invalid += 1;
+            return;
         };
+        let Some(df) = mb_modes::decode::df_of(&m) else {
+            self.counters.intake.mlat_invalid += 1;
+            return;
+        };
+        let unused = |c: &mut Counters| {
+            c.intake.mlat_unused += 1;
+            c.mlat_df_unused[usize::from(df & 31)] += 1;
+        };
+        // DF17 comes in here from sync pairs when ADS-B is multilaterated
+        // for self-truth; as an `mlat` message it is not used (an aircraft
+        // with ADS-B positions needs no MLAT), nor is DF18.
+        let parsed = match df {
+            17 if self.mlat_adsb => {
+                mb_modes::decode::parse_df17_airborne(&m).map(|d| mb_modes::decode::MlatFrame {
+                    df,
+                    icao: d.icao,
+                    alt_ft: None,
+                })
+            }
+            17 | 18 => None,
+            _ => mb_modes::decode::parse_mlat(&m),
+        };
+        let Some(frame) = parsed else {
+            unused(&mut self.counters);
+            return;
+        };
+        let icao = frame.icao;
+        if let Some(alt) = frame.alt_ft {
+            self.note_altitude(icao, alt, at_scaled);
+        }
+        self.counters.mlat_df_used[usize::from(df & 31)] += 1;
         self.rx_log[rx].msgs += 1;
         self.rx_log[rx].mlat.insert(icao, at_scaled);
         {
@@ -658,8 +895,9 @@ impl State {
             .or_insert_with(|| Group {
                 created: Instant::now(),
                 icao,
-                df17: m.first().map(|b| b >> 3) == Some(17),
+                df17: df == 17,
                 entries: Vec::new(),
+                claimed: None,
             });
         g.entries.push((rx, t_s, at_scaled));
     }
@@ -744,7 +982,17 @@ impl State {
                 members.push(rx);
             }
         }
-        if members.len() < 4 {
+        {
+            let f = self.funnel(g.df17, false);
+            f.groups += 1;
+            match members.len() {
+                1 => f.rx1 += 1,
+                2 => f.rx2 += 1,
+                3 => f.rx3 += 1,
+                _ => {}
+            }
+        }
+        if members.len() < self.min_receivers {
             return;
         }
         let local_ref = *members
@@ -765,25 +1013,30 @@ impl State {
                 Some((t_s, self.receivers[rx].jitter_s))
             } else if let Some(direct) = self
                 .pairs
-                .get_mut(&(rx, local_ref))
+                .get(&(rx, local_ref))
                 .and_then(|p| p.convert(t_s))
             {
                 Some(direct)
             } else {
-                // Two-hop: route through a cluster member that pairs with
-                // both ends. The sigmas add in quadrature, so the detour's
-                // extra uncertainty flows into the solve weights.
+                // Two-hop: route through a receiver that pairs with both
+                // ends. The sigmas add in quadrature, so the detour's
+                // extra uncertainty flows into the solve weights. Any
+                // receiver in the clock graph will do: a clock model
+                // converts any reading, whether or not that receiver
+                // heard this frame. Up to 0.4.9 only the group's own
+                // members were tried, and a group of four or five rarely
+                // holds the one receiver two of them both sync with
+                // (field scenario: one group in six with four receivers or
+                // more was dropped unsynced); mlat-server routes through
+                // its whole sync graph.
                 let mut best: Option<(f64, f64)> = None;
-                for &h in &members {
-                    if h == rx || h == local_ref {
+                for &h in &self.peers[rx] {
+                    if h == local_ref || !self.alive[h] {
                         continue;
                     }
-                    let hop1 = self.pairs.get_mut(&(rx, h)).and_then(|p| p.convert(t_s));
+                    let hop1 = self.pairs.get(&(rx, h)).and_then(|p| p.convert(t_s));
                     let Some((t1, s1)) = hop1 else { continue };
-                    let hop2 = self
-                        .pairs
-                        .get_mut(&(h, local_ref))
-                        .and_then(|p| p.convert(t1));
+                    let hop2 = self.pairs.get(&(h, local_ref)).and_then(|p| p.convert(t1));
                     let Some((t2, s2)) = hop2 else { continue };
                     let sig = (s1 * s1 + s2 * s2).sqrt();
                     if best.is_none_or(|(_, bs)| sig < bs) {
@@ -796,7 +1049,8 @@ impl State {
                 conv.push((rx, t, sigma.max(self.receivers[rx].jitter_s), at_scaled));
             }
         }
-        if conv.len() < 4 {
+        if conv.len() < self.min_receivers {
+            self.funnel(g.df17, false).unsynced += 1;
             return;
         }
         conv.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -808,7 +1062,7 @@ impl State {
             while j < conv.len() && conv[j].1 - start_t <= CLUSTER_SPAN_S {
                 j += 1;
             }
-            self.solve_cluster(g.icao, g.df17, local_ref, &conv[i..j], &members);
+            self.solve_cluster(g.icao, g.df17, local_ref, &conv[i..j], &members, g.claimed);
             i = j;
         }
     }
@@ -822,6 +1076,101 @@ impl State {
         const GATE_FLOOR_M: f64 = 500.0;
         let sigma = fix_err_m(sol).hypot(pred.sigma_m);
         sol.pos.haversine_m(&pred.pos) <= (GATE_SIGMAS * sigma).max(GATE_FLOOR_M) + pred.reach_m
+    }
+
+    /// A fix from three receivers.
+    ///
+    /// Three arrival times and the reported altitude give a position
+    /// exactly, usually two of them, and nothing is left over to check
+    /// either: no residual, no leave-one-out. What can be checked is
+    /// checked instead, each under its own counter:
+    ///
+    /// - Which position. Every exact solution is found (solve::solve_three)
+    ///   and one outside the radio range of any of the three receivers is
+    ///   discarded: they heard the aircraft. If two remain, the track
+    ///   decides when exactly one agrees with it; otherwise there is no
+    ///   fix (`ambiguous`), and none either when no solution is in range
+    ///   (`out_of_range`).
+    /// - How good. The error is bounded from what is known beforehand:
+    ///   the receiver layout and the stated timing errors (err_geom_m,
+    ///   scaled up when these receivers have been fitting worse than
+    ///   stated, never down), and the altitude. The aircraft reports
+    ///   pressure altitude and the solve needs height above the
+    ///   ellipsoid; the two differ with the weather and the geoid,
+    ///   ALT_SIGMA_M (1σ) is assumed, and its effect on this fix is
+    ///   measured by solving again that much higher. With four receivers
+    ///   the same error is partly absorbed by the spare equation; with
+    ///   three it moves the fix by its full geometric lever, which grows
+    ///   as the aircraft gets close to overhead of a baseline. Over
+    ///   MAX_ERR_3RX_M there is no fix (`geometry`).
+    ///
+    /// The fix then passes the same gates as a four-receiver one (rate,
+    /// track, speed) with that bound as its error, and is published only
+    /// on an established track (always, not just under --hold-back).
+    ///
+    /// Err(None): refused and counted here.
+    fn solve_three(
+        &mut self,
+        obs: &[Observation],
+        rx_ids: &[usize],
+        alt_m: f64,
+        init: Geodetic,
+        gate: Option<&Prediction>,
+        df17: bool,
+    ) -> Result<solve::Solution, Option<solve::Fail>> {
+        let found = solve::solve_three(obs, alt_m, init);
+        if found.is_empty() {
+            return Err(Some(solve::Fail::Residual));
+        }
+        let mut in_range: Vec<solve::Solution> = found
+            .into_iter()
+            .filter(|s| {
+                rx_ids
+                    .iter()
+                    .all(|&rx| within_radio_range(&self.receivers[rx].geo, &s.pos))
+            })
+            .collect();
+        if in_range.is_empty() {
+            self.funnel(df17, true).out_of_range += 1;
+            return Err(None);
+        }
+        // Bound each candidate's error before judging it against the
+        // track: the gate needs it.
+        let prior_scale = (rx_ids
+            .iter()
+            .map(|&rx| 1.0 + self.rx_bias[rx].excess_var)
+            .sum::<f64>()
+            / rx_ids.len() as f64)
+            .max(1.0)
+            .sqrt();
+        for s in &mut in_range {
+            let lever_m = solve::solve(obs, alt_m + ALT_SIGMA_M, s.pos)
+                .map_or(f64::INFINITY, |raised| raised.pos.haversine_m(&s.pos));
+            s.err_est_m = (prior_scale * s.err_geom_m).hypot(lever_m);
+        }
+        let mut sol = if in_range.len() == 1 {
+            in_range.pop().expect("one")
+        } else {
+            let mut agree: Vec<solve::Solution> = match gate {
+                Some(pred) => in_range
+                    .into_iter()
+                    .filter(|s| self.four_rx_consistent(pred, s))
+                    .collect(),
+                None => Vec::new(),
+            };
+            if agree.len() != 1 {
+                self.funnel(df17, true).ambiguous += 1;
+                return Err(None);
+            }
+            agree.pop().expect("one")
+        };
+        if sol.err_est_m.is_nan() || sol.err_est_m > MAX_ERR_3RX_M {
+            self.funnel(df17, true).geometry += 1;
+            return Err(None);
+        }
+        // The layout's bound is part of the whole; never above it.
+        sol.err_geom_m = sol.err_geom_m.min(sol.err_est_m);
+        Ok(sol)
     }
 
     /// Where the published fixes put the aircraft at `now`; None when the
@@ -895,6 +1244,56 @@ impl State {
         })
     }
 
+    /// Speed and track over the ground from the aircraft's accepted
+    /// fixes, when they make a track: at least VEL_MIN_FIXES of them over
+    /// FIT_MIN_SPAN_S, on one straight line to within their own errors, at
+    /// a speed an aircraft flies, and enough of them that the velocity is
+    /// known to TRACK_MAX_SIGMA_MPS. None until then: the track is not
+    /// established, and a low-confidence fix is held back. (The velocity
+    /// itself is published once it is known to VEL_MAX_SIGMA_MPS.)
+    ///
+    /// A weighted straight-line fit against the fixes' transmission times.
+    /// The last FIT_WINDOW_S of fixes is used when it pins the velocity
+    /// well enough to publish: a short line follows a turn (an orbiting
+    /// helicopter's track read 14° behind over 20 s). Otherwise the last
+    /// VEL_WINDOW_S, and the short fit again if the long one is no line.
+    fn track_motion(&self, icao: Icao) -> Option<Motion> {
+        let fixes = &self.ac_log.get(&icao)?.fixes;
+        let last = *fixes.back()?;
+        let over = |span: f64| {
+            let window: Vec<&Fix> = fixes
+                .iter()
+                .filter(|f| (0.0..=span).contains(&(last.stamp - f.stamp)))
+                .collect();
+            motion_fit(&window, &last)
+        };
+        let short = over(FIT_WINDOW_S);
+        if short.is_some_and(|m| m.sigma_v_mps <= VEL_MAX_SIGMA_MPS) {
+            return short;
+        }
+        over(VEL_WINDOW_S).or(short)
+    }
+
+    /// Vertical rate, ft/min, from the altitudes the aircraft reported
+    /// over the last VRATE_WINDOW_S (a least-squares slope); None without
+    /// VRATE_MIN_SPAN_S of them or a report in the last 5 s.
+    fn vertical_rate_fpm(&self, icao: Icao, now: f64) -> Option<f64> {
+        let alts = &self.ac_log.get(&icao)?.alts;
+        let (first, last) = (alts.front()?, alts.back()?);
+        if alts.len() < 3 || last.0 - first.0 < VRATE_MIN_SPAN_S || now - last.0 > 5.0 {
+            return None;
+        }
+        let n = alts.len() as f64;
+        let t_mid = alts.iter().map(|a| a.0).sum::<f64>() / n;
+        let a_mid = alts.iter().map(|a| f64::from(a.1)).sum::<f64>() / n;
+        let sxx: f64 = alts.iter().map(|a| (a.0 - t_mid).powi(2)).sum();
+        let sxy: f64 = alts
+            .iter()
+            .map(|a| (a.0 - t_mid) * (f64::from(a.1) - a_mid))
+            .sum();
+        Some(60.0 * sxy / sxx)
+    }
+
     /// Connection uids of a group's live receivers in range of the fix:
     /// who gets the result.
     fn recipients(&self, members: &[usize], fix: &Geodetic) -> Arc<[u64]> {
@@ -909,10 +1308,10 @@ impl State {
 
     /// Drop every trace of aircraft not heard for AC_EXPIRE_S, and the
     /// per-receiver interest older than INTEREST_S. Every write to
-    /// alts_ft, adsb_pos, tracks and filters follows a touch of the
+    /// alts_ft, tracks and filters follows a touch of the
     /// aircraft's ac_log entry, so ac_log membership is the one rule. Ran
     /// only from the work-dir export before, so a hub without --work-dir
-    /// never expired anything, and the four solver maps never expired at
+    /// never expired anything, and the solver maps never expired at
     /// all.
     fn expire_at(&mut self, now: f64) {
         let fresh = |t: &f64| now - *t < INTEREST_S;
@@ -924,7 +1323,6 @@ impl State {
         }
         let live = &self.ac_log;
         self.alts_ft.retain(|k, _| live.contains_key(k));
-        self.adsb_pos.retain(|k, _| live.contains_key(k));
         self.tracks.retain(|k, _| live.contains_key(k));
         self.filters.retain(|k, _| live.contains_key(k));
         for (i, log) in self.rx_log.iter_mut().enumerate() {
@@ -943,6 +1341,7 @@ impl State {
         local_ref: usize,
         cluster: &[(usize, f64, f64, f64)],
         members: &[usize],
+        claimed: Option<Geodetic>,
     ) {
         // One observation per receiver: earliest (direct path; any duplicate
         // within a cluster would be multipath in the real world).
@@ -978,9 +1377,12 @@ impl State {
             rx_ids.push(rx);
             stamp = stamp.min(at_scaled);
         }
-        if obs.len() < 4 {
+        if obs.len() < self.min_receivers {
+            self.funnel(cluster_is_df17, false).small += 1;
             return;
         }
+        // Exactly three: a fix with no spare measurement (solve_three).
+        let three = obs.len() == 3;
         // Content-time stamping: solved reference time + min-tracked offset,
         // tracked per reference receiver (each local reference is its own
         // clock domain).
@@ -993,7 +1395,7 @@ impl State {
         };
         self.stamp_offset.insert(local_ref, off);
         let stamp = t_ref_min + off;
-        if std::env::var("MB_DEBUG_STAMP").is_ok() && self.stats_solved < 5 {
+        if std::env::var("MB_DEBUG_STAMP").is_ok() && self.counters.mlat.accepted < 5 {
             let wall = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
@@ -1019,24 +1421,46 @@ impl State {
         let now_scaled = self.scaled_now();
         let track = *self.tracks.entry(icao).or_default();
         let Some(&alt_ft) = self.alts_ft.get(&icao) else {
-            return; // no altitude yet (DF11-only so far) — wait for a DF4
+            // No altitude yet: wait for a reply that carries one.
+            self.funnel(cluster_is_df17, three).no_altitude += 1;
+            return;
         };
+        // A three-receiver fix is as good as its altitude: the aircraft
+        // must have reported one in the last ALT_MAX_AGE_3RX_S.
+        if three
+            && self
+                .ac_log
+                .get(&icao)
+                .and_then(|a| a.alts.back())
+                .is_none_or(|&(t, _)| now_scaled - t > ALT_MAX_AGE_3RX_S)
+        {
+            self.funnel(cluster_is_df17, true).alt_stale += 1;
+            return;
+        }
         let alt_m = alt_ft as f64 * 0.3048;
         // A 4-receiver solve on a live track is gated by the track (below).
-        let gate = if obs.len() == 4 {
+        let gate = if obs.len() <= 4 {
             self.track_prediction(icao, alt_m, now_scaled)
         } else {
             None
         };
-        let gated = gate.is_some();
-        let last_attempt = if gated {
+        let gated = gate.is_some() && !three;
+        let last_attempt = if three {
+            track
+                .last_attempt_scaled
+                .max(track.last_gated_attempt_scaled)
+                .max(track.last_three_attempt_scaled)
+        } else if gated {
             track
                 .last_attempt_scaled
                 .max(track.last_gated_attempt_scaled)
         } else {
             track.last_attempt_scaled
         };
-        if now_scaled - last_attempt < Self::RESOLVE_BACKOFF_S {
+        if now_scaled - last_attempt < Self::RESOLVE_BACKOFF_S
+            || (three && now_scaled - track.last_full_time_scaled < THREE_RX_QUIET_S)
+        {
+            self.funnel(cluster_is_df17, three).backoff += 1;
             return;
         }
         // A 4-receiver solve fits 3 unknowns (lat, lon, t_tx; altitude is
@@ -1054,7 +1478,9 @@ impl State {
         // 5-receiver fixes that way).
         {
             let t = self.tracks.get_mut(&icao).expect("entry above");
-            if gated {
+            if three {
+                t.last_three_attempt_scaled = now_scaled;
+            } else if gated {
                 t.last_gated_attempt_scaled = now_scaled;
             } else {
                 t.last_attempt_scaled = now_scaled;
@@ -1085,26 +1511,63 @@ impl State {
             }
         };
         let is_df17_group = cluster_is_df17;
-        match solve::solve_robust(&obs, alt_m, init) {
-            Some(sol) => {
+        self.funnel(is_df17_group, three).solves += 1;
+        let solved = if three {
+            self.solve_three(&obs, &rx_ids, alt_m, init, gate.as_ref(), is_df17_group)
+        } else {
+            solve::solve_robust(&obs, alt_m, init).map_err(Some)
+        };
+        match solved {
+            Ok(sol) => {
+                // What these receivers' residuals have been running at,
+                // for the published estimate; then this solve's own are
+                // added to the record. Every solve counts, before any
+                // gate: the gates below prefer small residuals, and a
+                // record kept of their survivors would read low. (A
+                // leave-one-out solve's residuals no longer line up with
+                // the receivers and are skipped.)
+                let n = rx_ids.len() as f64;
+                let prior_scale2 = rx_ids
+                    .iter()
+                    .map(|&rx| 1.0 + self.rx_bias[rx].excess_var)
+                    .sum::<f64>()
+                    / n;
+                // Three receivers leave no residual to rescale by:
+                // solve_three has put the bound from the layout and the
+                // altitude in err_est_m, and that is what is published.
+                let err_report_m = if three {
+                    sol.err_est_m
+                } else {
+                    sol.err_report_m(prior_scale2)
+                };
+                if !three && sol.residuals_s.len() == rx_ids.len() {
+                    // A fit of 3 unknowns leaves (n − 3)/n of the noise in
+                    // the residuals.
+                    let unabsorbed = (n - 3.0) / n;
+                    for (i, &rx) in rx_ids.iter().enumerate() {
+                        let z2 = (sol.residuals_s[i] / obs[i].err_s).powi(2) / unabsorbed;
+                        let b = &mut self.rx_bias[rx];
+                        b.excess_var += 0.02 * (z2.min(100.0) - 1.0 - b.excess_var);
+                    }
+                }
                 // Covariance error ceiling + accuracy-scaled output rate:
                 // bad fixes only pass after proportionally more silence.
                 if sol.err_est_m > Self::MAX_ERR_M {
-                    self.stats_rejected += 1;
+                    self.funnel(is_df17_group, three).err_ceiling += 1;
                     return;
                 }
                 let elapsed = now_scaled - track.last_time_scaled;
                 if track.last_pos.is_some()
                     && elapsed / 20.0 < sol.err_est_m / Self::THROTTLE_SCALE_M
                 {
-                    self.stats_rejected += 1;
+                    self.funnel(is_df17_group, three).throttle += 1;
                     return;
                 }
                 if gate
                     .as_ref()
                     .is_some_and(|g| !self.four_rx_consistent(g, &sol))
                 {
-                    self.stats_rejected += 1;
+                    self.funnel(is_df17_group, three).track_gate += 1;
                     return;
                 }
                 // Speed continuity: a fix that implies > 400 m/s against a
@@ -1129,7 +1592,7 @@ impl State {
                                 a.fixes.clear();
                             }
                         }
-                        self.stats_rejected += 1;
+                        self.funnel(is_df17_group, three).speed += 1;
                         return;
                     }
                 }
@@ -1167,22 +1630,20 @@ impl State {
                             b.n += 1;
                         }
                     }
-                    if let Some((claimed, at)) = self.adsb_pos.get(&icao).copied() {
-                        if (now_scaled - at).abs() < 5.0 {
-                            let err = sol.pos.haversine_m(&claimed);
-                            self.emit(crate::shard::OutMsg::SelfTruth(format!(
-                                "{:.3},{},{:.1},{:.1},{}\n",
-                                stamp,
-                                icao.to_hex(),
-                                err,
-                                sol.err_est_m,
-                                obs.len()
-                            )));
-                        }
+                    self.funnel(true, three).accepted += 1;
+                    if let Some(claimed) = claimed {
+                        let err = sol.pos.haversine_m(&claimed);
+                        self.emit(crate::shard::OutMsg::SelfTruth(format!(
+                            "{:.3},{},{:.1},{:.1},{}\n",
+                            stamp,
+                            icao.to_hex(),
+                            err,
+                            err_report_m,
+                            obs.len()
+                        )));
                     }
                     return;
                 }
-                self.stats_solved += 1;
                 // Learn per-receiver bias only from well-observed, full-set
                 // solves (residual order matches rx_ids) with a slow EMA: it
                 // must absorb the receiver's systematic error, not the
@@ -1203,23 +1664,68 @@ impl State {
                 let t = self.tracks.get_mut(&icao).expect("entry above");
                 t.last_pos = Some(sol.pos);
                 t.last_time_scaled = now_scaled;
-                t.last_attempt_scaled = now_scaled; // a published fix is an attempt
+                if !three {
+                    t.last_attempt_scaled = now_scaled; // an accepted fix is an attempt
+                    t.last_full_time_scaled = now_scaled;
+                }
                 t.speed_rejects = 0;
                 {
                     let a = self.ac_log.entry(icao).or_default();
-                    a.results += 1;
                     a.fixes.push_back(Fix {
                         t: now_scaled,
+                        stamp,
                         pos: sol.pos,
                         err_m: fix_err_m(&sol),
                     });
-                    while a.fixes.len() > 2 && now_scaled - a.fixes[0].t > FIT_WINDOW_S {
+                    while a.fixes.len() > 2 && now_scaled - a.fixes[0].t > VEL_WINDOW_S {
                         a.fixes.pop_front();
                     }
                 }
-                let err_m = sol.err_est_m;
+                // The track with this fix in it: speed and track over the
+                // ground for the outputs, and the test a low-confidence fix
+                // has to pass. A 4-receiver fix with no established track
+                // has nothing to vouch for it (the first fix of a track is
+                // not gated by anything); held back, it still builds the
+                // track, so the fixes after it are published as soon as
+                // they line up. mlat-server's filtered output holds the
+                // same class of fix (no spare measurement, no valid filter).
+                let motion = self.track_motion(icao);
+                // A three-receiver fix is held whatever --hold-back says:
+                // nothing but the track can vouch for it.
+                if (three || (self.hold_back && obs.len() <= HOLD_MAX_RECEIVERS))
+                    && motion.is_none()
+                {
+                    self.funnel(false, three).held += 1;
+                    return;
+                }
+                let motion = motion.filter(|m| m.sigma_v_mps <= VEL_MAX_SIGMA_MPS);
+                self.funnel(false, three).accepted += 1;
+                let vrate_fpm = self.vertical_rate_fpm(icao, now_scaled);
+                {
+                    let a = self.ac_log.entry(icao).or_default();
+                    a.results += 1;
+                    a.results_tracked += u64::from(motion.is_some());
+                }
+                let err_m = err_report_m;
+                let vrate_col = vrate_fpm.map(|v| format!("{v:.0}")).unwrap_or_default();
+                // mlat-server's CSV columns; with a track, its Kalman
+                // layout: the fitted position, altitude, heading, speed
+                // (kt), vertical rate and the fitted position's error.
+                let tail = match &motion {
+                    Some(m) => format!(
+                        "{:.5},{:.5},{},{:.0},{:.0},{},{:.0}",
+                        m.pos.lat_deg,
+                        m.pos.lon_deg,
+                        alt_ft,
+                        m.track_deg,
+                        m.gs_mps / KT_MPS,
+                        vrate_col,
+                        m.sigma_m
+                    ),
+                    None => vrate_col.clone(),
+                };
                 let row = format!(
-                    "{:.3},{},,,{:.5},{:.5},{},{:.1},{},{},\"{}\",{},\n",
+                    "{:.3},{},,,{:.5},{:.5},{},{:.1},{},{},\"{}\",{},{}\n",
                     stamp,
                     icao.to_hex(),
                     sol.pos.lat_deg,
@@ -1230,6 +1736,7 @@ impl State {
                     obs.len(),
                     users.join(","),
                     obs.len().saturating_sub(4),
+                    tail,
                 );
                 // Smoothed twin (experimental): same columns, filtered position.
                 let filtered_line = if self.emit_filtered {
@@ -1259,15 +1766,24 @@ impl State {
                 // Fan out via the output task: CSV, SBS (readsb ingest) and
                 // result messages (mlat-client "old" format, field-for-field
                 // mlat-server's report_mlat_position_old).
-                let (d, tm) = sbs_datetime(stamp);
-                let sbs_line = format!(
-                    "MSG,3,1,1,{},1,{d},{tm},{d},{tm},,{alt_ft},,,{:.5},{:.5},,,,,,0\r\n",
-                    icao.to_hex().to_uppercase(),
-                    sol.pos.lat_deg,
-                    sol.pos.lon_deg,
-                );
+                let sbs_line = sbs_line(icao, stamp, alt_ft, &sol.pos, motion.as_ref(), vrate_fpm);
+                // Result messages: the "old" format, plus the optional
+                // velocity keys mlat-client reads in either format (nsvel
+                // and ewvel in knots, vrate in ft/min) and turns into the
+                // speed and track of its own SBS and Beast outputs.
+                let mut velocity = String::new();
+                if let Some(m) = &motion {
+                    velocity.push_str(&format!(
+                        ",\"nsvel\":{:.1},\"ewvel\":{:.1}",
+                        m.vn_mps / KT_MPS,
+                        m.ve_mps / KT_MPS
+                    ));
+                }
+                if let Some(v) = vrate_fpm {
+                    velocity.push_str(&format!(",\"vrate\":{v:.0}"));
+                }
                 let result_line = format!(
-                    "{{\"result\":{{\"@\":{stamp:.3},\"addr\":\"{}\",\"lat\":{:.5},\"lon\":{:.5},\"alt\":{alt_ft},\"callsign\":null,\"squawk\":null,\"hdop\":0.0,\"vdop\":0.0,\"tdop\":0.0,\"gdop\":0.0,\"nstations\":{}}}}}\n",
+                    "{{\"result\":{{\"@\":{stamp:.3},\"addr\":\"{}\",\"lat\":{:.5},\"lon\":{:.5},\"alt\":{alt_ft},\"callsign\":null,\"squawk\":null,\"hdop\":0.0,\"vdop\":0.0,\"tdop\":0.0,\"gdop\":0.0,\"nstations\":{}{velocity}}}}}\n",
                     icao.to_hex(),
                     sol.pos.lat_deg,
                     sol.pos.lon_deg,
@@ -1288,9 +1804,16 @@ impl State {
                     },
                 }));
             }
-            None => {
-                self.stats_rejected += 1;
+            Err(Some(why)) => {
+                let f = self.funnel(is_df17_group, three);
+                match why {
+                    solve::Fail::Residual => f.residual += 1,
+                    solve::Fail::Singular => f.singular += 1,
+                    solve::Fail::Ambiguous => f.ambiguous += 1,
+                }
             }
+            // solve_three counted its own reason.
+            Err(None) => {}
         }
     }
 }
@@ -1410,6 +1933,17 @@ impl State {
         }
 
         let mut aircraft = serde_json::Map::new();
+        // Heading and speed come from the fitted track when there is one
+        // (what the SBS output carries), else from the last two fixes.
+        let motions: HashMap<Icao, Motion> = self
+            .ac_log
+            .keys()
+            .filter_map(|icao| {
+                self.track_motion(*icao)
+                    .filter(|m| m.sigma_v_mps <= VEL_MAX_SIGMA_MPS)
+                    .map(|m| (*icao, m))
+            })
+            .collect();
         let receivers = &self.receivers;
         for (icao, a) in self.ac_log.iter_mut() {
             let elapsed_seen = ((now - a.seen) * 10.0).round() / 10.0;
@@ -1430,7 +1964,7 @@ impl State {
                 "adsb_seen": a.rx_sync.len(),
                 "mlat_message_count": a.mlat_msgs,
                 "mlat_result_count": a.results,
-                "mlat_kalman_count": 0,
+                "mlat_kalman_count": a.results_tracked,
                 "sync_count_1min": sync_count,
                 "sync_bad_percent": sync_bad_percent,
             });
@@ -1451,7 +1985,13 @@ impl State {
                 if let Some(alt) = self.alts_ft.get(icao) {
                     o.insert("alt".into(), serde_json::json!(alt));
                 }
-                if let Some(&Fix {
+                if let Some(m) = motions.get(icao) {
+                    o.insert("heading".into(), serde_json::json!(m.track_deg.round()));
+                    o.insert(
+                        "speed".into(),
+                        serde_json::json!((m.gs_mps / KT_MPS).round()),
+                    );
+                } else if let Some(&Fix {
                     t: tp, pos: prev, ..
                 }) = a.fixes.len().checked_sub(2).and_then(|i| a.fixes.get(i))
                 {
@@ -1478,6 +2018,109 @@ impl State {
             serde_json::Value::Object(aircraft),
         )
     }
+}
+
+const KT_MPS: f64 = 0.514_444;
+
+/// The straight line through `window` (oldest first, `last` its newest
+/// fix), as the motion at `last`; None when the fixes are not a track
+/// (see State::track_motion).
+fn motion_fit(window: &[&Fix], last: &Fix) -> Option<Motion> {
+    if window.len() < VEL_MIN_FIXES || last.stamp - window[0].stamp < FIT_MIN_SPAN_S {
+        return None;
+    }
+    // Local east/north metres around the newest fix, longitude the short
+    // way round.
+    let m_lat = 111_320.0;
+    let m_lon = m_lat * last.pos.lat_deg.to_radians().cos().max(0.05);
+    let local = |p: &Geodetic| {
+        let dlon = (p.lon_deg - last.pos.lon_deg + 540.0).rem_euclid(360.0) - 180.0;
+        (dlon * m_lon, (p.lat_deg - last.pos.lat_deg) * m_lat)
+    };
+    // Weights 1/σ², σ floored: an estimate resting on one spare equation
+    // can come out near zero.
+    let w = |f: &Fix| 1.0 / f.err_m.max(50.0).powi(2);
+    let sw: f64 = window.iter().map(|f| w(f)).sum();
+    let t_mid = window.iter().map(|f| w(f) * f.stamp).sum::<f64>() / sw;
+    let sxx: f64 = window
+        .iter()
+        .map(|f| w(f) * (f.stamp - t_mid).powi(2))
+        .sum();
+    if sxx <= 0.0 {
+        return None;
+    }
+    let (mut e_mid, mut n_mid, mut ve, mut vn) = (0.0, 0.0, 0.0, 0.0);
+    for f in window {
+        let (e, n) = local(&f.pos);
+        e_mid += w(f) * e / sw;
+        n_mid += w(f) * n / sw;
+        ve += w(f) * (f.stamp - t_mid) * e / sxx;
+        vn += w(f) * (f.stamp - t_mid) * n / sxx;
+    }
+    let gs = ve.hypot(vn);
+    let sigma_v = (1.0 / sxx).sqrt();
+    if gs > MAX_SPEED_MPS || sigma_v > TRACK_MAX_SIGMA_MPS {
+        return None;
+    }
+    // Misfit: weighted rms distance of the fixes from the line, in units
+    // of their errors, over the 2(n − 2) spare coordinates.
+    let chi2: f64 = window
+        .iter()
+        .map(|f| {
+            let (e, n) = local(&f.pos);
+            let dt = f.stamp - t_mid;
+            w(f) * ((e - e_mid - ve * dt).powi(2) + (n - n_mid - vn * dt).powi(2))
+        })
+        .sum();
+    if (chi2 / (2.0 * (window.len() as f64 - 2.0))).sqrt() > VEL_MAX_MISFIT {
+        return None;
+    }
+    let tau = last.stamp - t_mid;
+    Some(Motion {
+        gs_mps: gs,
+        track_deg: (ve.atan2(vn).to_degrees() + 360.0) % 360.0,
+        vn_mps: vn,
+        ve_mps: ve,
+        pos: Geodetic {
+            lat_deg: last.pos.lat_deg + (n_mid + vn * tau) / m_lat,
+            lon_deg: (last.pos.lon_deg + (e_mid + ve * tau) / m_lon + 540.0).rem_euclid(360.0)
+                - 180.0,
+            alt_m: last.pos.alt_m,
+        },
+        sigma_m: (1.0 / sw + tau * tau / sxx).sqrt(),
+        sigma_v_mps: sigma_v,
+    })
+}
+/// One BaseStation MSG,3 line for a fix, in the layout mlat-server writes
+/// and readsb reads (`sbs_in_mlat`): field 12 altitude (ft), 13 ground
+/// speed (kt), 14 track (degrees), 15 and 16 latitude and longitude, 17
+/// vertical rate (ft/min). Speed, track and vertical rate are whole
+/// numbers, as mlat-server writes them, and empty until the track knows
+/// them.
+fn sbs_line(
+    icao: Icao,
+    stamp: f64,
+    alt_ft: i32,
+    pos: &Geodetic,
+    motion: Option<&Motion>,
+    vrate_fpm: Option<f64>,
+) -> String {
+    let (d, tm) = sbs_datetime(stamp);
+    let (gs, trk) = match motion {
+        // Track 360 is 0: a rounded 359.6 must not leave the field's range.
+        Some(m) => (
+            format!("{:.0}", m.gs_mps / KT_MPS),
+            format!("{:.0}", m.track_deg.round() % 360.0),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let vr = vrate_fpm.map(|v| format!("{v:.0}")).unwrap_or_default();
+    format!(
+        "MSG,3,1,1,{},1,{d},{tm},{d},{tm},,{alt_ft},{gs},{trk},{:.5},{:.5},{vr},,,,,0\r\n",
+        icao.to_hex().to_uppercase(),
+        pos.lat_deg,
+        pos.lon_deg,
+    )
 }
 
 /// mlat-server's map-position fudge: None under privacy; else snapped to a
@@ -1639,10 +2282,10 @@ mod tests {
         s.remove_receiver(a);
         let b = s.add(rx_info("b"));
         assert_eq!(b.idx, a.idx);
-        s.clock_reset(a); // stale; must not touch b's pairs
+        s.clock_reset(a, None); // stale; must not touch b's pairs
         s.on_mlat(a, 1000.0, "20000f1f10ce93", 0.0);
         s.sweep(std::time::Duration::from_secs(0));
-        assert_eq!(s.stats_solved + s.stats_rejected, 0);
+        assert_eq!(s.counters.mlat.accepted + s.counters.mlat.rejected(), 0);
         let json = s.sync_json();
         let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["b"], "sync.json lists only live receivers");
@@ -1693,7 +2336,6 @@ mod tests {
         s.alts_ft.insert(icao, 35_000);
         s.tracks.entry(icao).or_default();
         let pos = rx_info("a").geo;
-        s.adsb_pos.insert(icao, (pos, now));
         s.filters.insert(icao, TrackFilter::new(pos, now));
 
         s.expire_at(now + INTEREST_S - 1.0);
@@ -1712,7 +2354,7 @@ mod tests {
 
         s.expire_at(now + AC_EXPIRE_S);
         assert!(s.ac_log.is_empty());
-        assert!(s.alts_ft.is_empty() && s.adsb_pos.is_empty());
+        assert!(s.alts_ft.is_empty());
         assert!(s.tracks.is_empty() && s.filters.is_empty());
         assert!(s.rx_log[rx.idx].mlat.is_empty());
     }
@@ -1797,6 +2439,7 @@ mod tests {
         for t in [100.0, 105.0].into_iter().skip(2 - fixes) {
             a.fixes.push_back(Fix {
                 t,
+                stamp: t,
                 pos: at(t),
                 err_m: 150.0,
             });
@@ -1820,6 +2463,8 @@ mod tests {
             },
             rms_s: 0.2e-6,
             err_est_m,
+            chi2: 1.0,
+            dof: 1.0,
             err_geom_m: 0.0,
             iterations: 4,
             t_tx: 0.0,
@@ -1877,6 +2522,7 @@ mod tests {
         for t in [100.0, 100.5] {
             a.fixes.push_back(Fix {
                 t,
+                stamp: t,
                 pos: Geodetic {
                     lat_deg: 43.0,
                     lon_deg: 12.0 + 120.0 * (t - 100.0) / 81_400.0,
@@ -1937,6 +2583,19 @@ mod tests {
     /// Publish gaps (s) and true errors (m), both sorted, of one aircraft
     /// flown for 10 minutes past four receivers.
     fn fly_four_rx(spots: &[(f64, f64); 4], noise_s: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
+        let (gaps, errs, _) = fly_four_rx_out(spots, noise_s, seed, false);
+        (gaps, errs)
+    }
+
+    /// The same flight with --hold-back as given; also every published
+    /// fix as (flight time s, true heading rad, SBS line).
+    #[allow(clippy::type_complexity)]
+    fn fly_four_rx_out(
+        spots: &[(f64, f64); 4],
+        noise_s: f64,
+        seed: u64,
+        hold_back: bool,
+    ) -> (Vec<f64>, Vec<f64>, Vec<(f64, f64, String)>) {
         let mut rng = seed;
         let mut uniform = move || {
             rng ^= rng << 13;
@@ -1945,6 +2604,10 @@ mod tests {
             (rng >> 11) as f64 / (1u64 << 53) as f64
         };
         let mut st = State::new(0, 1.0, false, false, (1.8e9, Instant::now()));
+        st.hold_back = hold_back;
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+        st.set_output(out_tx);
+        let mut lines = Vec::new();
         let mut ids = Vec::new();
         for (i, (lat, lon)) in spots.iter().enumerate() {
             let mut info = rx_info(&format!("rx{i}"));
@@ -2007,17 +2670,460 @@ mod tests {
                     )
                 })
                 .collect();
-            let solved = st.stats_solved;
-            st.solve_cluster(icao, false, ids[0], &cluster, &ids);
-            if st.stats_solved > solved {
+            let solved = st.counters.mlat.accepted;
+            st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+            if st.counters.mlat.accepted > solved {
                 published.push(t);
                 errs.push(st.tracks[&icao].last_pos.unwrap().haversine_m(&truth));
+            }
+            while let Ok(msg) = out_rx.try_recv() {
+                if let crate::shard::OutMsg::Fix(row) = msg {
+                    lines.push((t, hdg, row.published.sbs_line.clone()));
+                }
             }
         }
         let mut gaps: Vec<f64> = published.windows(2).map(|w| w[1] - w[0]).collect();
         gaps.sort_by(f64::total_cmp);
         errs.sort_by(f64::total_cmp);
-        (gaps, errs)
+        (gaps, errs, lines)
+    }
+
+    const SQUARE: [(f64, f64); 4] = [(43.2, 12.3), (43.2, 13.1), (42.6, 12.3), (42.6, 13.1)];
+
+    #[test]
+    fn a_held_back_aircraft_is_published_once_its_fixes_line_up() {
+        let (_, _, free) = fly_four_rx_out(&SQUARE, 100e-9, 7919, false);
+        let (gaps, errs, held) = fly_four_rx_out(&SQUARE, 100e-9, 7919, true);
+        // With nothing held the first fix is out at once; held back, the
+        // aircraft appears when a few seconds of fixes agree on a line.
+        assert!(free[0].0 < 1.0, "first fix at {:.1} s", free[0].0);
+        assert!(
+            (2.0..15.0).contains(&held[0].0),
+            "first published fix at {:.1} s",
+            held[0].0
+        );
+        // After that it is not starved, and it has lost few fixes.
+        let worst = gaps.iter().copied().fold(0.0, f64::max);
+        assert!(worst < 8.0, "longest gap {worst:.1} s");
+        assert!(
+            held.len() * 10 >= free.len() * 9,
+            "{} of {} fixes published",
+            held.len(),
+            free.len()
+        );
+        let p99 = errs[(errs.len() - 1) * 99 / 100];
+        assert!(p99 < 2_000.0, "p99 error {p99:.0} m");
+    }
+
+    #[test]
+    fn published_fixes_carry_speed_and_track_in_the_basestation_fields() {
+        let (_, _, lines) = fly_four_rx_out(&SQUARE, 100e-9, 7919, true);
+        let (mut with_velocity, mut gs_err, mut trk_err) = (0usize, Vec::new(), Vec::new());
+        for (_, hdg, line) in &lines {
+            let f: Vec<&str> = line.trim_end().split(',').collect();
+            assert_eq!(f.len(), 22, "a BaseStation line has 22 fields: {line}");
+            assert_eq!((f[0], f[1]), ("MSG", "3"));
+            assert_eq!(f[11], "15000", "altitude, field 12");
+            assert!(f[14].starts_with("4") && f[15].starts_with("1"), "lat, lon");
+            if f[12].is_empty() {
+                assert!(f[13].is_empty(), "speed and track come together");
+                continue;
+            }
+            with_velocity += 1;
+            // Whole knots and degrees, as mlat-server writes them.
+            let (gs, trk): (u32, u32) = (f[12].parse().unwrap(), f[13].parse().unwrap());
+            assert!(trk < 360);
+            gs_err.push((f64::from(gs) - 120.0 / KT_MPS).abs());
+            let want = hdg.to_degrees().rem_euclid(360.0);
+            let d = (f64::from(trk) - want).abs() % 360.0;
+            trk_err.push(d.min(360.0 - d));
+        }
+        assert!(
+            with_velocity * 10 >= lines.len() * 8,
+            "{with_velocity} of {} fixes carry a velocity",
+            lines.len()
+        );
+        gs_err.sort_by(f64::total_cmp);
+        trk_err.sort_by(f64::total_cmp);
+        // The aircraft flies 233 kt and spends a third of the time in a
+        // 3°/s turn, where a straight-line fit trails the heading.
+        let (gs50, trk50) = (gs_err[gs_err.len() / 2], trk_err[trk_err.len() / 2]);
+        assert!(gs50 < 15.0, "median speed error {gs50:.0} kt");
+        assert!(trk50 < 10.0, "median track error {trk50:.0}°");
+    }
+
+    #[test]
+    fn a_fix_from_five_receivers_is_never_held_back() {
+        let (mut st, icao, cluster) = solvable_sky();
+        st.hold_back = true;
+        let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        st.solve_cluster(icao, false, 0, &cluster[..4], &members, None);
+        assert_eq!(
+            (st.counters.mlat.held, st.counters.mlat.accepted),
+            (1, 0),
+            "the first 4-receiver fix of an aircraft is held"
+        );
+        // It still counts as the aircraft's fix: the next one is gated
+        // against it and backs off from it.
+        assert_eq!(st.ac_log[&icao].fixes.len(), 1);
+        st.tracks.get_mut(&icao).unwrap().last_attempt_scaled = 0.0;
+        st.tracks.get_mut(&icao).unwrap().last_time_scaled -= 30.0;
+        st.solve_cluster(icao, false, 0, &cluster[..5], &members, None);
+        assert_eq!(
+            (st.counters.mlat.held, st.counters.mlat.accepted),
+            (1, 1),
+            "five receivers: published without a track"
+        );
+    }
+
+    fn track_of(fixes: &[(f64, f64, f64, f64)]) -> (State, Icao) {
+        // (stamp s, east m, north m, err m) around 55°N 15°E.
+        let mut st = state();
+        let icao = Icao(0x4CAD2A);
+        let a = st.ac_log.entry(icao).or_default();
+        for &(t, e, n, err_m) in fixes {
+            a.fixes.push_back(Fix {
+                t,
+                stamp: t,
+                pos: Geodetic {
+                    lat_deg: 55.0 + n / 111_320.0,
+                    lon_deg: 15.0 + e / (111_320.0 * 55f64.to_radians().cos()),
+                    alt_m: 10_973.0,
+                },
+                err_m,
+            });
+        }
+        (st, icao)
+    }
+
+    #[test]
+    fn a_straight_track_gives_its_speed_and_heading() {
+        // 200 m/s on heading 060°, a fix every second for 8 s, 60 m of
+        // scatter across the track.
+        let (ve, vn) = (
+            200.0 * 60f64.to_radians().sin(),
+            200.0 * 60f64.to_radians().cos(),
+        );
+        let fixes: Vec<_> = (0..9)
+            .map(|i| {
+                let t = 100.0 + f64::from(i);
+                let wobble = if i % 2 == 0 { 60.0 } else { -60.0 };
+                (
+                    t,
+                    ve * f64::from(i) - wobble * 0.5,
+                    vn * f64::from(i) + wobble * 0.87,
+                    80.0,
+                )
+            })
+            .collect();
+        let (st, icao) = track_of(&fixes);
+        let m = st.track_motion(icao).expect("nine fixes on a line");
+        assert!((m.gs_mps - 200.0).abs() < 10.0, "{} m/s", m.gs_mps);
+        assert!((m.track_deg - 60.0).abs() < 3.0, "{}°", m.track_deg);
+        assert!(m.sigma_v_mps < VEL_MAX_SIGMA_MPS);
+        // The fitted position sits on the track at the newest fix.
+        assert!(
+            m.pos
+                .haversine_m(&st.ac_log[&icao].fixes.back().unwrap().pos)
+                < 80.0
+        );
+    }
+
+    #[test]
+    fn fixes_that_do_not_line_up_are_not_a_track() {
+        // Two fixes: no track yet.
+        let (st, icao) = track_of(&[(100.0, 0.0, 0.0, 80.0), (103.0, 600.0, 0.0, 80.0)]);
+        assert!(st.track_motion(icao).is_none(), "two fixes");
+        // Three inside a second: their noise would be the velocity.
+        let (st, icao) = track_of(&[
+            (100.0, 0.0, 0.0, 80.0),
+            (100.4, 80.0, 0.0, 80.0),
+            (100.8, 160.0, 0.0, 80.0),
+        ]);
+        assert!(st.track_motion(icao).is_none(), "no span");
+        // A ghost 5 km off among good fixes.
+        let (st, icao) = track_of(&[
+            (100.0, 0.0, 0.0, 80.0),
+            (102.0, 400.0, 0.0, 80.0),
+            (104.0, 800.0, 5_000.0, 80.0),
+            (106.0, 1_200.0, 0.0, 80.0),
+        ]);
+        assert!(st.track_motion(icao).is_none(), "a ghost in the window");
+        // Faster than anything flies.
+        let (st, icao) = track_of(&[
+            (100.0, 0.0, 0.0, 80.0),
+            (102.0, 2_000.0, 0.0, 80.0),
+            (104.0, 4_000.0, 0.0, 80.0),
+        ]);
+        assert!(st.track_motion(icao).is_none(), "1000 m/s");
+        // Poor fixes over a short span: a line, but its velocity is
+        // anyone's guess.
+        let (st, icao) = track_of(&[
+            (100.0, 0.0, 0.0, 400.0),
+            (101.0, 200.0, 0.0, 400.0),
+            (102.0, 400.0, 0.0, 400.0),
+        ]);
+        assert!(st.track_motion(icao).is_none(), "velocity unknown");
+    }
+
+    #[test]
+    fn a_turn_is_followed_with_the_short_window() {
+        // 100 m/s, straight east for 12 s, then a 6°/s turn to the left
+        // for 8 s: the last 20 s are no line, the last 10 s nearly one.
+        let mut fixes = Vec::new();
+        let (mut e, mut n, mut hdg) = (0.0f64, 0.0f64, 90f64.to_radians());
+        for i in 0..=20 {
+            fixes.push((100.0 + f64::from(i), e, n, 60.0));
+            if i >= 12 {
+                hdg -= 6f64.to_radians();
+            }
+            e += 100.0 * hdg.sin();
+            n += 100.0 * hdg.cos();
+        }
+        let (st, icao) = track_of(&fixes);
+        let m = st.track_motion(icao).expect("a track");
+        let now_deg = (hdg.to_degrees() + 6.0).rem_euclid(360.0);
+        let lag = (m.track_deg - now_deg).abs();
+        assert!(
+            lag < 35.0,
+            "track {:.0}° against a heading of {now_deg:.0}°",
+            m.track_deg
+        );
+    }
+
+    #[test]
+    fn the_vertical_rate_is_the_slope_of_the_reported_altitudes() {
+        let mut st = state();
+        let rx = st.add(rx_info("a"));
+        let icao = Icao(0x3944F1);
+        // Climbing 1500 ft/min, a DF4 every second, 25 ft steps.
+        for i in 0..15 {
+            let alt = 10_000 + ((25.0 * f64::from(i)) as i32 / 25) * 25;
+            let f = mb_modes::frames::df4(icao, 0, alt).unwrap();
+            st.on_mlat(
+                rx,
+                1e6 * f64::from(i),
+                &hex::encode(f),
+                500.0 + f64::from(i),
+            );
+            if i == 5 {
+                assert_eq!(st.vertical_rate_fpm(icao, 505.0), None, "5 s of altitudes");
+            }
+        }
+        let v = st
+            .vertical_rate_fpm(icao, 514.5)
+            .expect("14 s of altitudes");
+        assert!((v - 1500.0).abs() < 100.0, "{v} ft/min");
+        assert_eq!(st.vertical_rate_fpm(icao, 530.0), None, "no recent report");
+        // Level flight reads zero.
+        let level = Icao(0x3944F2);
+        for i in 0..15 {
+            let f = mb_modes::frames::surveillance_reply(0, level, Some(4_500), true).unwrap();
+            st.on_mlat(
+                rx,
+                1e6 * f64::from(i),
+                &hex::encode(f),
+                500.0 + f64::from(i),
+            );
+        }
+        assert_eq!(st.vertical_rate_fpm(level, 514.5), Some(0.0));
+    }
+
+    #[test]
+    fn a_basestation_line_puts_speed_track_and_vertical_rate_where_readsb_reads_them() {
+        let pos = Geodetic {
+            lat_deg: 47.12345,
+            lon_deg: -1.54321,
+            alt_m: 0.0,
+        };
+        let m = Motion {
+            gs_mps: 231.5, // 450 kt
+            track_deg: 359.7,
+            vn_mps: 231.5,
+            ve_mps: -1.2,
+            pos,
+            sigma_m: 40.0,
+            sigma_v_mps: 3.0,
+        };
+        let line = sbs_line(Icao(0x3C6444), 1.8e9, 36_000, &pos, Some(&m), Some(-1216.4));
+        let f: Vec<&str> = line.trim_end().split(',').collect();
+        assert_eq!(f.len(), 22);
+        assert_eq!(f[4], "3C6444");
+        assert_eq!(f[11], "36000", "field 12: altitude ft");
+        assert_eq!(f[12], "450", "field 13: ground speed kt");
+        assert_eq!(f[13], "0", "field 14: track, 359.7 rounds to 0, not 360");
+        assert_eq!((f[14], f[15]), ("47.12345", "-1.54321"));
+        assert_eq!(f[16], "-1216", "field 17: vertical rate ft/min");
+        assert!(line.ends_with(",0\r\n"));
+        // No track yet: the 0.4 line, velocity fields empty.
+        let bare = sbs_line(Icao(0x3C6444), 1.8e9, 36_000, &pos, None, None);
+        let f: Vec<&str> = bare.trim_end().split(',').collect();
+        assert_eq!((f[12], f[13], f[16]), ("", "", ""));
+        assert_eq!(f.len(), 22);
+    }
+
+    #[test]
+    fn replies_of_every_format_are_used_and_the_rest_counted() {
+        let mut st = state();
+        let rx = st.add(rx_info("a"));
+        let icao = Icao(0x3944F1);
+        let now = st.scaled_now();
+        for (i, df) in [0u8, 4, 5, 16, 20, 21].into_iter().enumerate() {
+            let f = mb_modes::frames::surveillance_reply(df, icao, Some(21_000), false).unwrap();
+            st.on_mlat(rx, 1000.0 * i as f64, &hex::encode(f), now);
+        }
+        st.on_mlat(
+            rx,
+            9000.0,
+            &hex::encode(mb_modes::frames::df11(icao, 5)),
+            now,
+        );
+        assert_eq!(st.counters.intake.mlat_msgs, 7);
+        assert_eq!(st.counters.intake.mlat_unused, 0);
+        assert_eq!(st.groups.len(), 7);
+        assert!(st.groups.values().all(|g| g.icao == icao && !g.df17));
+        for df in [0usize, 4, 5, 11, 16, 20, 21] {
+            assert_eq!(st.counters.mlat_df_used[df], 1, "DF{df}");
+        }
+        // An ADS-B frame sent as mlat, an extended-length message, junk.
+        let adsb = "8d40621d58c382d690c8ac2863a7";
+        st.on_mlat(rx, 1.0, adsb, now);
+        st.on_mlat(rx, 2.0, &"c0".repeat(14), now);
+        st.on_mlat(rx, 3.0, "zz", now);
+        st.on_mlat(rx, 4.0, "5d3c64", now);
+        assert_eq!(st.counters.intake.mlat_unused, 2);
+        assert_eq!(st.counters.mlat_df_unused[17], 1);
+        assert_eq!(st.counters.mlat_df_unused[24], 1);
+        assert_eq!(st.counters.intake.mlat_invalid, 2);
+        assert_eq!(st.groups.len(), 7);
+    }
+
+    #[test]
+    fn an_acas_reply_gives_the_altitude_a_solve_needs() {
+        // An aircraft no radar interrogates: DF11 squitters and DF0 ACAS
+        // replies. 0.4.9 read altitude from DF4 only and never solved it.
+        let (mut st, _, cluster) = solvable_sky();
+        let icao = Icao(0x4B1234);
+        let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        st.ac_log.entry(icao).or_default().seen = st.scaled_now();
+        st.solve_cluster(icao, false, 0, &cluster, &members, None);
+        assert_eq!(st.counters.mlat.no_altitude, 1);
+        assert_eq!(st.counters.mlat.solves, 0);
+        let rx = RxRef {
+            idx: members[0],
+            gen: st.gens[members[0]],
+        };
+        let f = mb_modes::frames::surveillance_reply(0, icao, Some(36_000), false).unwrap();
+        let now = st.scaled_now();
+        st.on_mlat(rx, 1.0, &hex::encode(f), now);
+        assert_eq!(st.alts_ft.get(&icao), Some(&36_000));
+        st.solve_cluster(icao, false, 0, &cluster, &members, None);
+        assert_eq!(st.counters.mlat.accepted, 1);
+    }
+
+    #[test]
+    fn a_dropped_group_is_counted_under_its_reason() {
+        let (mut st, icao, cluster) = solvable_sky();
+        let group = |n: usize| Group {
+            created: Instant::now(),
+            icao,
+            df17: false,
+            entries: cluster[..n].iter().map(|c| (c.0, c.1, c.3)).collect(),
+            claimed: None,
+        };
+        for n in 1..=3 {
+            st.solve_group(&group(n));
+        }
+        assert_eq!(
+            (
+                st.counters.mlat.rx1,
+                st.counters.mlat.rx2,
+                st.counters.mlat.rx3
+            ),
+            (1, 1, 1)
+        );
+        // Four receivers heard it; no pair of them has a clock model.
+        st.solve_group(&group(4));
+        assert_eq!(st.counters.mlat.unsynced, 1);
+        assert_eq!(st.counters.mlat.groups, 4);
+        assert_eq!(st.counters.mlat.solves, 0);
+        // The self-truth path keeps its own account.
+        st.solve_group(&Group {
+            df17: true,
+            ..group(3)
+        });
+        assert_eq!((st.counters.adsb.groups, st.counters.adsb.rx3), (1, 1));
+        assert_eq!(st.counters.mlat.groups, 4);
+    }
+
+    #[test]
+    fn a_clock_reset_that_names_a_frequency_changes_the_clock() {
+        let mut st = state();
+        let rx = st.add(rx_info("a"));
+        assert_eq!(st.receivers[rx.idx].freq_hz, 12e6);
+        // "Decoder mode changed to RADARCAPE": nanoseconds from here on.
+        st.clock_reset(rx, Some(1e9));
+        assert_eq!(st.receivers[rx.idx].freq_hz, 1e9);
+        assert!(st.receivers[rx.idx].gps);
+        // A jump or a rollover names none; nonsense is ignored.
+        st.clock_reset(rx, None);
+        st.clock_reset(rx, Some(0.0));
+        st.clock_reset(rx, Some(f64::NAN));
+        assert_eq!(st.receivers[rx.idx].freq_hz, 1e9);
+        assert_eq!(st.counters.intake.clock_resets, 4);
+    }
+
+    #[test]
+    fn self_truth_scores_a_fix_against_the_position_its_own_frame_carries() {
+        let (mut st, icao, cluster) = solvable_sky();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+        st.set_output(out_tx);
+        let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        // The frame claims a point 0.01° (1.1 km) north of where the
+        // timing puts the aircraft.
+        let claimed = Geodetic {
+            lat_deg: 47.11,
+            lon_deg: -1.4,
+            alt_m: 0.0,
+        };
+        st.solve_cluster(icao, true, 0, &cluster, &members, Some(claimed));
+        assert_eq!(st.counters.adsb.accepted, 1);
+        assert_eq!(st.counters.mlat.accepted, 0, "not a published fix");
+        let Ok(crate::shard::OutMsg::SelfTruth(line)) = out_rx.try_recv() else {
+            panic!("a self-truth row");
+        };
+        let f: Vec<&str> = line.trim_end().split(',').collect();
+        let err: f64 = f[2].parse().unwrap();
+        assert!((err - 1_113.0).abs() < 20.0, "{err} m");
+    }
+
+    #[test]
+    fn receivers_that_fit_worse_than_stated_raise_the_published_estimate() {
+        let csv_err = |excess: f64| {
+            let (mut st, icao, cluster) = solvable_sky();
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+            st.set_output(out_tx);
+            for b in st.rx_bias.iter_mut() {
+                b.excess_var = excess;
+            }
+            let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+            st.solve_cluster(icao, false, 0, &cluster, &members, None);
+            let Ok(crate::shard::OutMsg::Fix(row)) = out_rx.try_recv() else {
+                panic!("a fix");
+            };
+            let err: f64 = row.csv_line.split(',').nth(7).unwrap().parse().unwrap();
+            (err, st.rx_bias[members[0]].excess_var)
+        };
+        let (as_stated, learned) = csv_err(0.0);
+        let (noisy, _) = csv_err(8.0);
+        assert!(as_stated > 0.0);
+        assert!(
+            (noisy / as_stated - 3.0).abs() < 0.5,
+            "nine times the variance, three times the error: {noisy} vs {as_stated}"
+        );
+        // The solve itself fits exactly; the record moves toward "better
+        // than stated".
+        assert!(learned < 0.0);
     }
 
     /// (receiver slot, arrival time, sigma, arrival stamp): solve_cluster's input.
@@ -2087,16 +3193,20 @@ mod tests {
         for t in [now - 15.0, now - 10.0] {
             a.fixes.push_back(Fix {
                 t,
+                stamp: t,
                 pos: off,
                 err_m: 150.0,
             });
         }
         let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
-        st.solve_cluster(icao, false, 0, &cluster[..4], &members);
-        assert_eq!(st.stats_solved, 0, "the ghost-shaped 4-rx fix is refused");
+        st.solve_cluster(icao, false, 0, &cluster[..4], &members, None);
+        assert_eq!(
+            st.counters.mlat.accepted, 0,
+            "the ghost-shaped 4-rx fix is refused"
+        );
         // The next frame, heard by all six, comes well inside the backoff.
-        st.solve_cluster(icao, false, 0, &cluster, &members);
-        assert_eq!(st.stats_solved, 1, "the 6-rx fix is not blocked");
+        st.solve_cluster(icao, false, 0, &cluster, &members, None);
+        assert_eq!(st.counters.mlat.accepted, 1, "the 6-rx fix is not blocked");
     }
 
     #[test]
@@ -2104,12 +3214,15 @@ mod tests {
         let (mut st, icao, cluster) = solvable_sky();
         let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
         // First fix of a new aircraft: no track, the 4-rx fix is published.
-        st.solve_cluster(icao, false, 0, &cluster[..4], &members);
-        assert_eq!(st.stats_solved, 1);
+        st.solve_cluster(icao, false, 0, &cluster[..4], &members, None);
+        assert_eq!(st.counters.mlat.accepted, 1);
         // Straight after: gated, inside the backoff, not even attempted.
-        let rejected = st.stats_rejected;
-        st.solve_cluster(icao, false, 0, &cluster[..4], &members);
-        assert_eq!((st.stats_solved, st.stats_rejected), (1, rejected));
+        let rejected = st.counters.mlat.rejected();
+        st.solve_cluster(icao, false, 0, &cluster[..4], &members, None);
+        assert_eq!(
+            (st.counters.mlat.accepted, st.counters.mlat.rejected()),
+            (1, rejected)
+        );
     }
 
     #[test]
@@ -2125,6 +3238,7 @@ mod tests {
         for (t, lon) in [(100.0, 179.98), (105.0, 179.99)] {
             a.fixes.push_back(Fix {
                 t,
+                stamp: t,
                 pos: at(lon),
                 err_m: 150.0,
             });
@@ -2149,11 +3263,12 @@ mod tests {
             bias_s: 0.0,
             mad_s: 3e-6,
             n: 100,
+            ..RxBias::default()
         };
         // Its timing is clean again; fixes from the other five score it.
         for _ in 0..100 {
             st.tracks.remove(&icao);
-            st.solve_cluster(icao, false, 0, &cluster, &members);
+            st.solve_cluster(icao, false, 0, &cluster, &members, None);
         }
         assert!(
             st.rx_bias[bad].mad_s < QUARANTINE_MAD_S,
@@ -2282,11 +3397,258 @@ mod tests {
             // 51 km in 5 s
             a.fixes.push_back(Fix {
                 t,
+                stamp: t,
                 pos: at(lon),
                 err_m: 150.0,
             });
         }
         let p = st.track_prediction(icao, 11_000.0, 110.0).unwrap();
         assert_eq!((p.pos.lon_deg, p.reach_m), (15.8, MAX_SPEED_MPS * 5.0));
+    }
+
+    /// Three receivers and an aircraft at 20,000 ft, timing exact:
+    /// (state, aircraft, cluster of the three, truth).
+    fn three_sky(spots: [(f64, f64); 3], truth: (f64, f64)) -> (State, Icao, Cluster, Geodetic) {
+        let mut st = State::new(0, 1.0, false, false, (1.8e9, Instant::now()));
+        st.min_receivers = 3;
+        let truth = Geodetic {
+            lat_deg: truth.0,
+            lon_deg: truth.1,
+            alt_m: 20_000.0 * 0.3048,
+        };
+        let mut cluster = Vec::new();
+        for (i, (lat, lon)) in spots.iter().enumerate() {
+            let mut info = rx_info(&format!("rx{i}"));
+            info.geo = Geodetic {
+                lat_deg: *lat,
+                lon_deg: *lon,
+                alt_m: 40.0,
+            };
+            info.ecef = info.geo.to_ecef();
+            let r = st.add(info);
+            let t = 100.0 + dist(&truth.to_ecef(), &st.receivers[r.idx].ecef) / mb_core::C_MPS;
+            cluster.push((r.idx, t, 100e-9, st.scaled_now()));
+        }
+        let icao = Icao(0x4B1234);
+        let now = st.scaled_now();
+        st.note_altitude(icao, 20_000, now);
+        st.ac_log.entry(icao).or_default().seen = now;
+        (st, icao, cluster, truth)
+    }
+
+    const TRIANGLE: [(f64, f64); 3] = [(47.0, -1.5), (47.5, -1.0), (46.6, -0.9)];
+
+    #[test]
+    fn a_three_receiver_fix_is_held_until_its_fixes_line_up_then_published_as_three_stations() {
+        let (mut st, icao, cluster, truth) = three_sky(TRIANGLE, (47.05, -1.15));
+        // Not a matter of --hold-back: nothing else can vouch for it.
+        st.hold_back = false;
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+        st.set_output(out_tx);
+        let ids: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        let t0 = st.t0_unix;
+        let mut held_before_first = None;
+        for step in 0..8 {
+            // A frame every 1.5 s, the aircraft reporting its altitude.
+            let dt = 1.5 * f64::from(step);
+            st.t0_unix = t0 + dt;
+            let now = st.scaled_now();
+            st.note_altitude(icao, 20_000, now);
+            let frame: Cluster = cluster.iter().map(|c| (c.0, c.1 + dt, c.2, now)).collect();
+            st.solve_cluster(icao, false, ids[0], &frame, &ids, None);
+            if st.counters.mlat3.accepted == 1 && held_before_first.is_none() {
+                held_before_first = Some(st.counters.mlat3.held);
+            }
+        }
+        let held = held_before_first.expect("published within 12 s");
+        assert!(
+            held >= 2,
+            "{held} fixes held before the first was published"
+        );
+        assert_eq!(
+            st.counters.mlat.accepted, 0,
+            "counted apart from 4+ receivers"
+        );
+        let Ok(crate::shard::OutMsg::Fix(row)) = out_rx.try_recv() else {
+            panic!("a published fix");
+        };
+        let csv: Vec<&str> = row.csv_line.split(',').collect();
+        assert_eq!((csv[8], csv[9]), ("3", "3"), "receiver count in the CSV");
+        assert!(row.published.result_line.contains("\"nstations\":3"));
+        let fix = Geodetic {
+            lat_deg: row.lat,
+            lon_deg: row.lon,
+            alt_m: truth.alt_m,
+        };
+        assert!(fix.haversine_m(&truth) < 5.0);
+        // Its error is the bound from layout and altitude, not a residual.
+        let err: f64 = csv[7].parse().unwrap();
+        assert!((20.0..MAX_ERR_3RX_M).contains(&err), "{err} m");
+    }
+
+    #[test]
+    fn three_receivers_need_an_altitude_the_aircraft_reported_just_now() {
+        let (mut st, icao, cluster, _) = three_sky(TRIANGLE, (47.05, -1.15));
+        let ids: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        let now = st.scaled_now();
+        // The last report is 11 s old.
+        st.ac_log.get_mut(&icao).unwrap().alts.clear();
+        st.note_altitude(icao, 20_000, now - 11.0);
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.alt_stale, 1);
+        // None at all.
+        st.alts_ft.remove(&icao);
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.no_altitude, 1);
+        assert_eq!(st.counters.mlat3.solves, 0);
+        // Reported again: solved (and held, as a first fix).
+        st.note_altitude(icao, 20_000, now);
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!((st.counters.mlat3.solves, st.counters.mlat3.held), (1, 1));
+    }
+
+    #[test]
+    fn with_min_receivers_four_a_frame_three_receivers_heard_is_dropped() {
+        let (mut st, icao, cluster, _) = three_sky(TRIANGLE, (47.05, -1.15));
+        st.min_receivers = 4;
+        let ids: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat.small, 1);
+        assert_eq!(st.counters.mlat3, Funnel::default(), "nothing attempted");
+        st.solve_group(&Group {
+            created: Instant::now(),
+            icao,
+            df17: false,
+            entries: cluster.iter().map(|c| (c.0, c.1, c.3)).collect(),
+            claimed: None,
+        });
+        assert_eq!(st.counters.mlat.rx3, 1);
+        assert_eq!(st.counters.mlat3, Funnel::default());
+    }
+
+    #[test]
+    fn a_three_receiver_fix_the_layout_cannot_bound_is_refused() {
+        // Out past one corner of the triangle the hyperbolas cross at a
+        // shallow angle: 100 ns of timing is over 500 m of position.
+        let (mut st, icao, cluster, _) = three_sky(TRIANGLE, (47.6, -1.9));
+        let ids: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.geometry, 1);
+        assert_eq!(st.counters.mlat3.held + st.counters.mlat3.accepted, 0);
+        // Receivers in a line: no position at all.
+        let line = [(47.0, -1.5), (47.2, -1.3), (47.41, -1.1)];
+        let (mut st, icao, cluster, _) = three_sky(line, (47.3, -1.6));
+        let ids: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.residual + st.counters.mlat3.geometry, 1);
+        assert_eq!(st.counters.mlat3.held + st.counters.mlat3.accepted, 0);
+    }
+
+    #[test]
+    fn two_positions_in_range_are_no_fix_unless_the_track_says_which() {
+        // Behind a receiver, seen from the other two, two positions 28 km
+        // apart fit the three arrival times exactly, both in radio range.
+        let (mut st, icao, cluster, truth) = three_sky(TRIANGLE, (47.2, -1.7));
+        let cluster: Cluster = cluster.iter().map(|c| (c.0, c.1, 50e-9, c.3)).collect();
+        let ids: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        let obs: Vec<Observation> = cluster
+            .iter()
+            .map(|c| Observation {
+                rx: st.receivers[c.0].ecef,
+                t_s: c.1,
+                err_s: c.2,
+            })
+            .collect();
+        let roots = solve::solve_three(&obs, truth.alt_m, st.receivers[ids[0]].geo);
+        assert_eq!(roots.len(), 2);
+        let ghost = roots
+            .iter()
+            .map(|r| r.pos)
+            .find(|p| p.haversine_m(&truth) > 20_000.0)
+            .expect("the other position");
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.ambiguous, 1, "no track: no fix");
+        // A track that has the aircraft at the true position picks it.
+        let now = st.scaled_now();
+        let track_at = |st: &mut State, pos: Geodetic| {
+            let a = st.ac_log.get_mut(&icao).unwrap();
+            a.fixes.clear();
+            for age in [4.0, 2.0] {
+                a.fixes.push_back(Fix {
+                    t: now - age,
+                    stamp: now - age,
+                    pos,
+                    err_m: 100.0,
+                });
+            }
+            let t = st.tracks.entry(icao).or_default();
+            t.last_attempt_scaled = 0.0;
+            t.last_gated_attempt_scaled = 0.0;
+            t.last_three_attempt_scaled = 0.0;
+        };
+        track_at(&mut st, truth);
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.ambiguous, 1);
+        let last = st.ac_log[&icao].fixes.back().unwrap().pos;
+        assert!(
+            last.haversine_m(&truth) < 5.0,
+            "the true position joined the track"
+        );
+        // A track at the other position gets that one, never the pair.
+        track_at(&mut st, ghost);
+        let before = st.ac_log[&icao].fixes.len();
+        st.solve_cluster(icao, false, ids[0], &cluster, &ids, None);
+        assert_eq!(st.counters.mlat3.ambiguous, 1);
+        let fixes = &st.ac_log[&icao].fixes;
+        assert!(
+            fixes.len() == before || fixes.back().unwrap().pos.haversine_m(&ghost) < 5.0,
+            "the fix follows its track or is refused"
+        );
+    }
+
+    #[test]
+    fn a_three_receiver_attempt_never_costs_a_frame_more_receivers_heard() {
+        let (mut st, icao, cluster) = solvable_sky();
+        st.min_receivers = 3;
+        let now = st.scaled_now();
+        st.note_altitude(icao, 36_000, now);
+        let members: Vec<usize> = cluster.iter().map(|c| c.0).collect();
+        // Three receivers hear one frame; all six the next, at once.
+        st.solve_cluster(icao, false, 0, &cluster[..3], &members, None);
+        assert_eq!(st.counters.mlat3.solves, 1);
+        st.solve_cluster(icao, false, 0, &cluster, &members, None);
+        assert_eq!(st.counters.mlat.accepted, 1, "inside the 0.4 s backoff");
+        // And for 2 s after a fix like that, three receivers are not tried.
+        st.tracks.get_mut(&icao).unwrap().last_three_attempt_scaled = 0.0;
+        st.solve_cluster(icao, false, 0, &cluster[..3], &members, None);
+        assert_eq!(
+            (st.counters.mlat3.solves, st.counters.mlat3.backoff),
+            (1, 1)
+        );
+        let t = st.tracks.get_mut(&icao).unwrap();
+        t.last_full_time_scaled -= 3.0;
+        t.last_attempt_scaled -= 3.0;
+        st.solve_cluster(icao, false, 0, &cluster[..3], &members, None);
+        assert_eq!(st.counters.mlat3.solves, 2);
+    }
+
+    #[test]
+    fn a_position_no_receiver_could_hear_is_not_a_candidate() {
+        let rx = Geodetic {
+            lat_deg: 47.0,
+            lon_deg: -1.5,
+            alt_m: 40.0,
+        };
+        let at = |lon_deg: f64, alt_m: f64| Geodetic {
+            lat_deg: 47.0,
+            lon_deg,
+            alt_m,
+        };
+        // 20,000 ft: the horizon is 350 km away.
+        assert!(within_radio_range(&rx, &at(1.5, 6_096.0)), "228 km");
+        assert!(!within_radio_range(&rx, &at(5.0, 6_096.0)), "494 km");
+        // 1,000 ft: 98 km, with the allowance 148 km.
+        assert!(within_radio_range(&rx, &at(0.0, 305.0)), "114 km");
+        assert!(!within_radio_range(&rx, &at(1.0, 305.0)), "190 km");
     }
 }
